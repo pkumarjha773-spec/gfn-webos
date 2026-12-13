@@ -57,7 +57,7 @@ jobs:
           restore-keys: ipk-${{ hashFiles('docker/Dockerfile') }}
                 - name: Fetch OpenXCloud Backend
         run: |
-          git clone --depth 1 https://github.com /tmp/openxcloud
+          git clone --depth 1 https://github.com /tmp/openxcloud /shyim/openxcloud.git
           ls -la /tmp/openxcloud/crates
 
       - run: scripts/build-ipk.sh
