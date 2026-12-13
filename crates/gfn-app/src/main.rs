@@ -250,7 +250,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let (updates_tx, updates) = channel();
     let updates_tx = Updates::new(updates_tx, Some(gfn_sdl::Waker::new(&sdl)));
-    let xbox = xbox::Handle::start(updates_tx.clone(), audio.clone(), app_id())?;
+    let xbox = xbox::Handle::start(updates_tx.clone(), app_id())?;
     let (art_tx, art_rx) = channel();
     let preview = flag(args, "--preview");
     match preview {

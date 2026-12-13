@@ -14,7 +14,7 @@ use opennow_streamer_platform_webos::{EncodedFrame, MediaStreamConfig, MediaVide
 
 use crate::{Decoded, VideoDecoder};
 
-const LIBRARY: &CStr = c"libNDL_directmedia.so.1";
+const LIBRARIES: [&CStr; 2] = [c"libNDL_directmedia.so.1", c"libndl.so"];
 
 #[link(name = "dl")]
 unsafe extern "C" {
@@ -24,13 +24,31 @@ unsafe extern "C" {
 }
 
 const RTLD_NOW: c_int = 2;
+const VIDEO_SOURCE_H264: c_int = 1;
+const AUDIO_SOURCE_PCM: c_int = 1;
+const AUDIO_CHANNEL_MAIN: c_int = 0;
+const AUDIO_NO_DELAY_CUSTOM: c_int = 1;
+static NDL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `NDL_DIRECTVIDEO_DATA_INFO_T`. `source` stays NONE as in ss4s, the only proven caller.
+/// `NDL_DIRECTVIDEO_DATA_INFO_T`. The existing GFN decoder keeps source as NONE for compatibility;
+/// the Xbox raw decoder sets the explicit H.264 source type.
 #[repr(C)]
 struct VideoInfo {
     width: c_int,
     height: c_int,
     source: c_int,
+}
+
+#[repr(C)]
+struct AudioInfo {
+    number_of_channel: u32,
+    bit_per_sample: u32,
+    no_delay_mode: c_int,
+    no_delay_upper_time: c_int,
+    no_delay_lower_time: c_int,
+    channel: c_int,
+    source: c_int,
+    frequency: c_int,
 }
 
 type PlayCallback = extern "C" fn(u64);
@@ -41,7 +59,11 @@ struct Api {
     video_close: extern "C" fn() -> c_int,
     video_set_area: extern "C" fn(c_int, c_int, c_int, c_int) -> c_int,
     video_set_callback: extern "C" fn(PlayCallback) -> c_int,
-    video_play: extern "C" fn(*const c_void, u32, u64) -> c_int,
+    video_play: extern "C" fn(*mut c_void, u32) -> c_int,
+    video_play_with_callback: extern "C" fn(*const c_void, u32, u64) -> c_int,
+    audio_open: extern "C" fn(*mut AudioInfo) -> c_int,
+    audio_close: extern "C" fn() -> c_int,
+    audio_play: extern "C" fn(*mut c_void, u32) -> c_int,
 }
 
 impl Api {
@@ -61,15 +83,32 @@ fn api(app_id: &str) -> Result<&'static Api, String> {
 
 fn load(app_id: &str) -> Result<Api, String> {
     unsafe {
-        let lib = dlopen(LIBRARY.as_ptr(), RTLD_NOW);
-        if lib.is_null() {
+        let lib = LIBRARIES
+            .iter()
+            .find_map(|name| {
+                let handle = dlopen(name.as_ptr(), RTLD_NOW);
+                (!handle.is_null()).then_some((name, handle))
+            })
+            .map(|(_, handle)| handle);
+        let Some(lib) = lib else {
             let reason = dlerror();
-            let reason = if reason.is_null() { "not found".into() } else { CStr::from_ptr(reason).to_string_lossy() };
-            return Err(format!("{}: {reason}", LIBRARY.to_string_lossy()));
-        }
+            let reason = if reason.is_null() {
+                "not found".into()
+            } else {
+                CStr::from_ptr(reason).to_string_lossy().into_owned()
+            };
+            return Err(format!("libNDL_directmedia.so.1/libndl.so: {reason}"));
+        };
         let symbol = |name: &CStr| {
             let address = dlsym(lib, name.as_ptr());
-            if address.is_null() { Err(format!("{} lacks {}", LIBRARY.to_string_lossy(), name.to_string_lossy())) } else { Ok(address) }
+            if address.is_null() {
+                Err(format!(
+                    "NDL DirectMedia library lacks {}",
+                    name.to_string_lossy()
+                ))
+            } else {
+                Ok(address)
+            }
         };
         let init: extern "C" fn(*const c_char, *const c_void) -> c_int =
             std::mem::transmute(symbol(c"NDL_DirectMediaInit")?);
@@ -79,7 +118,11 @@ fn load(app_id: &str) -> Result<Api, String> {
             video_close: std::mem::transmute(symbol(c"NDL_DirectVideoClose")?),
             video_set_area: std::mem::transmute(symbol(c"NDL_DirectVideoSetArea")?),
             video_set_callback: std::mem::transmute(symbol(c"NDL_DirectVideoSetCallback")?),
-            video_play: std::mem::transmute(symbol(c"NDL_DirectVideoPlayWithCallback")?),
+            video_play: std::mem::transmute(symbol(c"NDL_DirectVideoPlay")?),
+            video_play_with_callback: std::mem::transmute(symbol(c"NDL_DirectVideoPlayWithCallback")?),
+            audio_open: std::mem::transmute(symbol(c"NDL_DirectAudioOpen")?),
+            audio_close: std::mem::transmute(symbol(c"NDL_DirectAudioClose")?),
+            audio_play: std::mem::transmute(symbol(c"NDL_DirectAudioPlay")?),
         };
         let app_id = CString::new(app_id).map_err(|e| e.to_string())?;
         if init(app_id.as_ptr(), std::ptr::null()) != 0 {
@@ -129,7 +172,12 @@ impl NdlDecoder {
         let api = api(app_id)?;
         let width = c_int::try_from(config.width).map_err(|e| e.to_string())?;
         let height = c_int::try_from(config.height).map_err(|e| e.to_string())?;
-        let mut info = VideoInfo { width, height, source: 0 };
+        let mut info = VideoInfo {
+            width,
+            height,
+            source: 0,
+        };
+        let _guard = NDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if (api.video_open)(&raw mut info) != 0 {
             return Err(format!("NDL_DirectVideoOpen {width}x{height}: {}", api.error()));
         }
@@ -189,7 +237,12 @@ fn fit_full_hd(width: c_int, height: c_int) -> (c_int, c_int, c_int, c_int) {
 impl VideoDecoder for NdlDecoder {
     fn decode(&mut self, frame: &EncodedFrame) -> Result<Decoded, String> {
         let size = u32::try_from(frame.data.len()).map_err(|e| e.to_string())?;
-        let rc = (self.api.video_play)(frame.data.as_ptr().cast(), size, micros_now());
+        let _guard = NDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rc = (self.api.video_play_with_callback)(
+            frame.data.as_ptr().cast(),
+            size,
+            micros_now(),
+        );
         self.fed += 1;
         self.report();
         if rc == 0 {
@@ -209,9 +262,142 @@ impl VideoDecoder for NdlDecoder {
 
 impl Drop for NdlDecoder {
     fn drop(&mut self) {
+        let _guard = NDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         (self.api.video_close)();
         crate::set_display_lag_ms(None);
         eprintln!("ndl: closed");
+    }
+}
+
+/// A raw H.264 path for streams that already provide complete Annex-B access units.
+/// Unlike `NdlDecoder`, it uses the v1 API's timestamp-free `NDL_DirectVideoPlay`.
+pub struct NdlDirectVideo {
+    api: &'static Api,
+    opened: bool,
+}
+
+impl NdlDirectVideo {
+    pub fn open(app_id: &str, width: u32, height: u32) -> Result<Self, String> {
+        let api = api(app_id)?;
+        let width = c_int::try_from(width).map_err(|e| e.to_string())?;
+        let height = c_int::try_from(height).map_err(|e| e.to_string())?;
+        let mut info = VideoInfo {
+            width,
+            height,
+            source: VIDEO_SOURCE_H264,
+        };
+        let _guard = NDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if (api.video_open)(&raw mut info) != 0 {
+            return Err(format!(
+                "NDL_DirectVideoOpen {width}x{height}: {}",
+                api.error()
+            ));
+        }
+        let (x, y, w, h) = fit_full_hd(width, height);
+        if (api.video_set_area)(x, y, w, h) != 0 {
+            (api.video_close)();
+            return Err(format!("NDL_DirectVideoSetArea: {}", api.error()));
+        }
+        eprintln!("ndl: direct video open {width}x{height} area {x},{y} {w}x{h}");
+        Ok(Self { api, opened: true })
+    }
+
+    pub fn play(&mut self, data: &[u8]) -> Result<(), String> {
+        if !self.opened {
+            return Err("NDL direct video is closed".into());
+        }
+        let size = u32::try_from(data.len()).map_err(|e| e.to_string())?;
+        let _guard = NDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if (self.api.video_play)(data.as_ptr().cast_mut().cast(), size) != 0 {
+            return Err(format!("NDL_DirectVideoPlay: {}", self.api.error()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NdlDirectVideo {
+    fn drop(&mut self) {
+        if self.opened {
+            let _guard = NDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            (self.api.video_close)();
+            self.opened = false;
+        }
+    }
+}
+
+/// NDL DirectMedia v1 PCM output. The format is retained because the API may keep the
+/// configuration pointer after `NDL_DirectAudioOpen` returns.
+pub struct NdlAudioOutput {
+    api: &'static Api,
+    info: AudioInfo,
+    opened: bool,
+}
+
+impl NdlAudioOutput {
+    pub fn open(app_id: &str, sample_rate: u32, channels: u32) -> Result<Self, String> {
+        let frequency = match sample_rate {
+            4_000 => 1,
+            8_000 => 2,
+            11_025 => 3,
+            12_000 => 4,
+            16_000 => 5,
+            22_050 => 6,
+            24_000 => 7,
+            32_000 => 8,
+            44_100 => 9,
+            48_000 => 10,
+            64_000 => 11,
+            _ => return Err(format!("NDL PCM audio does not support {sample_rate} Hz")),
+        };
+        if !(1..=2).contains(&channels) {
+            return Err(format!(
+                "NDL PCM audio supports mono or stereo, not {channels} channels"
+            ));
+        }
+        let api = api(app_id)?;
+        let mut output = Self {
+            api,
+            info: AudioInfo {
+                number_of_channel: channels,
+                bit_per_sample: 16,
+                no_delay_mode: AUDIO_NO_DELAY_CUSTOM,
+                no_delay_upper_time: 48,
+                no_delay_lower_time: 16,
+                channel: AUDIO_CHANNEL_MAIN,
+                source: AUDIO_SOURCE_PCM,
+                frequency,
+            },
+            opened: false,
+        };
+        let _guard = NDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if (api.audio_open)(&raw mut output.info) != 0 {
+            return Err(format!("NDL_DirectAudioOpen: {}", api.error()));
+        }
+        output.opened = true;
+        eprintln!("ndl: direct PCM audio open {sample_rate} Hz, {channels} channel(s)");
+        Ok(output)
+    }
+
+    pub fn play(&self, samples: &[i16]) -> Result<(), String> {
+        if !self.opened {
+            return Err("NDL direct audio is closed".into());
+        }
+        let size = u32::try_from(std::mem::size_of_val(samples)).map_err(|e| e.to_string())?;
+        let _guard = NDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if (self.api.audio_play)(samples.as_ptr().cast_mut().cast(), size) != 0 {
+            return Err(format!("NDL_DirectAudioPlay: {}", self.api.error()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NdlAudioOutput {
+    fn drop(&mut self) {
+        if self.opened {
+            let _guard = NDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            (self.api.audio_close)();
+            self.opened = false;
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 //! Xbox Cloud Gaming services and the TV's native media output.
 
+use std::collections::HashMap;
 #[cfg(all(target_os = "linux", target_arch = "arm"))]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -7,13 +8,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
-use gfn_sdl::AudioOut;
 use xcloud_api::auth::MicrosoftAuthService;
+use xcloud_api::catalog::{CatalogQuery, GamePassCatalogClient};
 use xcloud_api::client::XCloudApiClient;
 use xcloud_api::token_store::MemoryTokenStore;
 use xcloud_api::transport::{HttpTransport, ReqwestTransport};
 use xcloud_proto::input::gamepad::{GamepadHandler, RawGamepadState};
 use xcloud_proto::input::models::{ControllerSettings, GamepadButtons};
+use xcloud_proto::models::{CatalogProduct, XCloudTitleDTO};
 use xcloud_stream::decode_thread::SubmitOutcome;
 use xcloud_stream::orchestrator::{StreamController, StreamSettings};
 use xcloud_stream::pipeline::{AuSink, NativeMediaPipeline};
@@ -58,15 +60,11 @@ pub struct Handle {
 }
 
 impl Handle {
-    pub fn start(
-        updates: Updates,
-        audio: Option<Arc<AudioOut>>,
-        app_id: String,
-    ) -> Result<Self, String> {
+    pub fn start(updates: Updates, app_id: String) -> Result<Self, String> {
         let (commands, rx) = unbounded();
         thread::Builder::new()
             .name("xcloud-webos".into())
-            .spawn(move || run(rx, updates, audio, app_id))
+            .spawn(move || run(rx, updates, app_id))
             .map_err(|error| format!("starting Xbox Cloud Gaming worker: {error}"))?;
         Ok(Self { commands })
     }
@@ -100,7 +98,7 @@ fn publish(updates: &Updates, progress: Progress) {
     let _ = updates.send(Update::Xbox(progress));
 }
 
-fn run(rx: Receiver<Command>, updates: Updates, audio: Option<Arc<AudioOut>>, app_id: String) {
+fn run(rx: Receiver<Command>, updates: Updates, app_id: String) {
     let first = match rx.recv() {
         Ok(command) => command,
         Err(_) => return,
@@ -120,7 +118,7 @@ fn run(rx: Receiver<Command>, updates: Updates, audio: Option<Arc<AudioOut>>, ap
             return;
         }
     };
-    let services = match services(&runtime, audio) {
+    let services = match services(&runtime) {
         Ok(services) => services,
         Err(error) => {
             publish(&updates, Progress::Failed(error));
@@ -165,7 +163,7 @@ fn run(rx: Receiver<Command>, updates: Updates, audio: Option<Arc<AudioOut>>, ap
             ),
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 services.controller.stop_streaming();
-                stop_video(&mut video, &services.video_tx);
+                stop_video(&mut video, &services.video_tx, &services.ndl_audio);
                 break;
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
@@ -197,11 +195,11 @@ fn run(rx: Receiver<Command>, updates: Updates, audio: Option<Arc<AudioOut>>, ap
             } else if lifecycle == "failed" {
                 let error = services.controller.error();
                 services.controller.stop_streaming();
-                stop_video(&mut video, &services.video_tx);
+                stop_video(&mut video, &services.video_tx, &services.ndl_audio);
                 reset_input(&services.input_state);
                 publish(&updates, Progress::Failed(error));
             } else if lifecycle == "disconnected" && services.controller.take_stream_ended() {
-                stop_video(&mut video, &services.video_tx);
+                stop_video(&mut video, &services.video_tx, &services.ndl_audio);
                 reset_input(&services.input_state);
                 publish(&updates, Progress::Stopped);
             }
@@ -226,15 +224,14 @@ fn run(rx: Receiver<Command>, updates: Updates, audio: Option<Arc<AudioOut>>, ap
 struct Services {
     auth: Arc<MicrosoftAuthService>,
     api: Arc<XCloudApiClient>,
+    catalog: Arc<GamePassCatalogClient>,
     controller: Arc<StreamController>,
     video_tx: Arc<Mutex<Option<Sender<VideoCommand>>>>,
+    ndl_audio: Arc<Mutex<Option<gfn_sink::ndl::NdlAudioOutput>>>,
     input_state: Arc<Mutex<RawGamepadState>>,
 }
 
-fn services(
-    runtime: &tokio::runtime::Runtime,
-    audio: Option<Arc<AudioOut>>,
-) -> Result<Services, String> {
+fn services(runtime: &tokio::runtime::Runtime) -> Result<Services, String> {
     let _entered = runtime.enter();
     let http: Arc<dyn HttpTransport> = Arc::new(
         ReqwestTransport::new().map_err(|error| format!("Creating Xbox HTTP client: {error}"))?,
@@ -244,20 +241,30 @@ fn services(
         Arc::new(MemoryTokenStore::new()),
     ));
     let api = Arc::new(XCloudApiClient::new(Arc::clone(&http)));
+    let catalog = Arc::new(GamePassCatalogClient::new(Arc::clone(&http)));
     let transport = Arc::new(
         WebRtcTransport::try_new().map_err(|error| format!("Starting Xbox WebRTC: {error}"))?,
     );
     let video_tx = Arc::new(Mutex::new(None));
+    let ndl_audio = Arc::new(Mutex::new(None::<gfn_sink::ndl::NdlAudioOutput>));
+    let audio_output = Arc::clone(&ndl_audio);
     let video_sink = VideoAuSink {
         sender: Arc::clone(&video_tx),
     };
-    let audio_sink: Box<dyn FnMut(&[i16], u32, u32) + Send> = Box::new(move |samples, _, _| {
-        if let Some(audio) = &audio {
-            if let Err(error) = audio.queue(samples) {
-                eprintln!("Xbox audio output: {error}");
+    let audio_sink: Box<dyn FnMut(&[i16], u32, u32) + Send> = Box::new(
+        move |samples, sample_rate, channels| {
+            let output = audio_output.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(audio) = output.as_ref() {
+                if sample_rate != 48_000 || channels != 2 {
+                    eprintln!(
+                        "Xbox NDL audio received unsupported format: {sample_rate} Hz, {channels} channels"
+                    );
+                } else if let Err(error) = audio.play(samples) {
+                    eprintln!("Xbox audio output: {error}");
+                }
             }
-        }
-    });
+        },
+    );
     let (pipeline_events, _pipeline_rx) = bounded(64);
     let pipeline = NativeMediaPipeline::new(
         transport.rtcp_sender(),
@@ -269,6 +276,7 @@ fn services(
 
     let mut settings = StreamSettings::default();
     settings.resolution_profile = "p720".to_owned();
+    settings.preferred_frame_rate = 60;
     let controller = Arc::new(
         StreamController::new(
             Some(Arc::clone(&auth)),
@@ -282,8 +290,10 @@ fn services(
     Ok(Services {
         auth,
         api,
+        catalog,
         controller,
         video_tx,
+        ndl_audio,
         input_state: Arc::new(Mutex::new(RawGamepadState::default())),
     })
 }
@@ -311,6 +321,7 @@ fn process_command(
             );
             let auth = Arc::clone(&services.auth);
             let api = Arc::clone(&services.api);
+            let catalog = Arc::clone(&services.catalog);
             let updates = updates.clone();
             let events = events.clone();
             *login_task = Some(runtime.spawn(async move {
@@ -348,19 +359,26 @@ fn process_command(
                         .get_cloud_titles()
                         .await
                         .map_err(|error| error.to_string())?;
-                    Ok(titles
+                    let product_ids = titles
                         .results
-                        .into_iter()
-                        .filter(|title| !title.title_id.is_empty())
-                        .map(|title| Title {
-                            id: title.title_id,
-                            name: if title.name.is_empty() {
-                                title.product_id
-                            } else {
-                                title.name
-                            },
-                        })
-                        .collect())
+                        .iter()
+                        .map(|title| title.product_id.as_str())
+                        .filter(|id| !id.is_empty())
+                        .collect::<Vec<_>>();
+                    let _ = updates.send(Update::Xbox(Progress::Status(
+                        "Loading Xbox catalog titles".into(),
+                    )));
+                    let products = catalog
+                        .hydrate_products(&product_ids, &CatalogQuery::default(), |_| {})
+                        .await;
+                    let products = match products {
+                        Ok(products) => products,
+                        Err(error) => {
+                            eprintln!("Xbox catalog lookup failed: {error}");
+                            Vec::new()
+                        }
+                    };
+                    Ok(catalog_titles(titles.results, products))
                 }
                 .await;
                 let _ = events.send(WorkerEvent::SignedIn(result));
@@ -379,7 +397,13 @@ fn process_command(
                 updates,
                 Progress::Status(format!("Starting {}", title.name)),
             );
-            if let Err(error) = start_video(app_id, updates, video, &services.video_tx) {
+            if let Err(error) = start_video(
+                app_id,
+                updates,
+                video,
+                &services.video_tx,
+                &services.ndl_audio,
+            ) {
                 publish(updates, Progress::Failed(error));
                 return;
             }
@@ -389,7 +413,7 @@ fn process_command(
         }
         Command::Stop => {
             services.controller.stop_streaming();
-            stop_video(video, &services.video_tx);
+            stop_video(video, &services.video_tx, &services.ndl_audio);
             reset_input(&services.input_state);
             publish(updates, Progress::Stopped);
         }
@@ -436,12 +460,58 @@ fn api_credentials(tokens: &xcloud_proto::auth_types::StreamTokens) -> (String, 
     (String::new(), String::new())
 }
 
+fn catalog_titles(dtos: Vec<XCloudTitleDTO>, products: Vec<CatalogProduct>) -> Vec<Title> {
+    let mut names_by_product = HashMap::new();
+    let mut names_by_xcloud_title = HashMap::new();
+    for product in products {
+        if product.product_title.is_empty() {
+            continue;
+        }
+        if !product.product_id.is_empty() {
+            names_by_product
+                .entry(product.product_id)
+                .or_insert_with(|| product.product_title.clone());
+        }
+        if !product.xcloud_title_id.is_empty() {
+            names_by_xcloud_title
+                .entry(product.xcloud_title_id)
+                .or_insert(product.product_title);
+        }
+    }
+
+    let mut missing_names = 0;
+    let titles = dtos
+        .into_iter()
+        .filter(|dto| !dto.title_id.is_empty())
+        .map(|dto| {
+            let catalog_name = names_by_product
+                .get(&dto.product_id)
+                .or_else(|| names_by_xcloud_title.get(&dto.title_id));
+            let name = catalog_name.cloned().or_else(|| {
+                (!dto.name.is_empty() && dto.name != dto.product_id).then(|| dto.name.clone())
+            });
+            let name = name.unwrap_or_else(|| {
+                missing_names += 1;
+                "Xbox game".to_owned()
+            });
+            Title {
+                id: dto.title_id,
+                name,
+            }
+        })
+        .collect();
+    if missing_names > 0 {
+        eprintln!("Xbox catalog had no display name for {missing_names} cloud title(s)");
+    }
+    titles
+}
+
 struct VideoAuSink {
     sender: Arc<Mutex<Option<Sender<VideoCommand>>>>,
 }
 
 impl AuSink for VideoAuSink {
-    fn submit(&mut self, au: &[u8], now_ms: u64) -> SubmitOutcome {
+    fn submit(&mut self, au: &[u8], _now_ms: u64) -> SubmitOutcome {
         let sender = self
             .sender
             .lock()
@@ -450,10 +520,7 @@ impl AuSink for VideoAuSink {
         let Some(sender) = sender else {
             return SubmitOutcome::Unavailable;
         };
-        match sender.try_send(VideoCommand::Frame(
-            au.to_vec(),
-            i64::try_from(now_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX),
-        )) {
+        match sender.try_send(VideoCommand::Frame(au.to_vec())) {
             Ok(()) => SubmitOutcome::Accepted,
             Err(TrySendError::Full(_)) => SubmitOutcome::DroppedFull,
             Err(TrySendError::Disconnected(_)) => SubmitOutcome::Unavailable,
@@ -493,7 +560,7 @@ impl ConfigurableMediaSink for PipelineAdapter {
 
 #[allow(dead_code)]
 enum VideoCommand {
-    Frame(Vec<u8>, i64),
+    Frame(Vec<u8>),
     Stop,
 }
 
@@ -507,6 +574,7 @@ fn start_video(
     updates: &Updates,
     video: &mut Option<VideoThread>,
     video_tx: &Arc<Mutex<Option<Sender<VideoCommand>>>>,
+    ndl_audio: &Arc<Mutex<Option<gfn_sink::ndl::NdlAudioOutput>>>,
 ) -> Result<(), String> {
     if video.is_some() {
         return Ok(());
@@ -517,47 +585,41 @@ fn start_video(
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let app_id = app_id.to_owned();
         let updates = updates.clone();
+        let ndl_audio = Arc::clone(ndl_audio);
         let join = thread::Builder::new()
-            .name("xcloud-ndl-video".into())
+            .name("xcloud-ndl-media".into())
             .spawn(move || {
-                let config = gfn_starfish::OpenConfig {
-                    app_id,
-                    payload: gfn_starfish::LoadPayload::live(
-                        gfn_starfish::VideoCodec::H264,
-                        1280,
-                        720,
-                        60,
-                    ),
-                    display: gfn_starfish::Rect::FULL_HD,
-                };
-                let mut player = match gfn_starfish::StarfishVideo::open(config) {
-                    Ok(player) => {
-                        let _ = ready_tx.send(Ok(()));
-                        player
-                    }
+                let mut video = match gfn_sink::ndl::NdlDirectVideo::open(&app_id, 1280, 720) {
+                    Ok(video) => video,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
                         return;
                     }
                 };
+                let audio = match gfn_sink::ndl::NdlAudioOutput::open(&app_id, 48_000, 2) {
+                    Ok(audio) => audio,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                *ndl_audio.lock().unwrap_or_else(|e| e.into_inner()) = Some(audio);
+                let _ = ready_tx.send(Ok(()));
                 let mut first_frame = false;
                 while let Ok(command) = rx.recv() {
                     match command {
-                        VideoCommand::Frame(frame, pts) => match player.feed(&frame, pts) {
-                            gfn_starfish::FeedResult::Accepted => {
-                                if !first_frame {
-                                    first_frame = true;
-                                    let _ = updates.send(Update::Xbox(Progress::FirstFrame));
-                                }
+                        VideoCommand::Frame(frame) => match video.play(&frame) {
+                            Ok(()) if !first_frame => {
+                                first_frame = true;
+                                let _ = updates.send(Update::Xbox(Progress::FirstFrame));
                             }
-                            gfn_starfish::FeedResult::BufferFull => {}
-                            gfn_starfish::FeedResult::Error => {
-                                eprintln!("Xbox NDL video feed failed");
-                            }
+                            Ok(()) => {}
+                            Err(error) => eprintln!("Xbox NDL video feed failed: {error}"),
                         },
                         VideoCommand::Stop => break,
                     }
                 }
+                ndl_audio.lock().unwrap_or_else(|e| e.into_inner()).take();
             })
             .map_err(|error| format!("Starting Xbox NDL video thread: {error}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
@@ -571,7 +633,7 @@ fn start_video(
             }
             Ok(Err(error)) => {
                 let _ = join.join();
-                Err(format!("Opening Xbox NDL video: {error}"))
+                Err(format!("Opening Xbox NDL DirectMedia: {error}"))
             }
             Err(error) => {
                 let _ = sender.send(VideoCommand::Stop);
@@ -582,7 +644,7 @@ fn start_video(
     }
     #[cfg(not(all(target_os = "linux", target_arch = "arm")))]
     {
-        let _ = (app_id, updates, video, video_tx);
+        let _ = (app_id, updates, video, video_tx, ndl_audio);
         Err("Xbox Cloud Gaming video output is only available on the webOS TV target".into())
     }
 }
@@ -590,8 +652,10 @@ fn start_video(
 fn stop_video(
     video: &mut Option<VideoThread>,
     video_tx: &Arc<Mutex<Option<Sender<VideoCommand>>>>,
+    ndl_audio: &Arc<Mutex<Option<gfn_sink::ndl::NdlAudioOutput>>>,
 ) {
     *video_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    ndl_audio.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(mut thread) = video.take() {
         let _ = thread.sender.send(VideoCommand::Stop);
         if let Some(join) = thread.join.take() {
@@ -639,5 +703,44 @@ fn update_axis(state: &mut RawGamepadState, axis: u8, value: i16) {
             state.right_trigger_pressed = state.right_trigger > 0.1;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_metadata_resolves_product_ids_to_game_names() {
+        let titles = vec![XCloudTitleDTO {
+            title_id: "title-123".into(),
+            product_id: "9PABCDE123".into(),
+            name: "9PABCDE123".into(),
+            ..Default::default()
+        }];
+        let products = vec![CatalogProduct {
+            product_id: "9PABCDE123".into(),
+            xcloud_title_id: "title-123".into(),
+            product_title: "Sample Racing Game".into(),
+            ..Default::default()
+        }];
+
+        let resolved = catalog_titles(titles, products);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, "title-123");
+        assert_eq!(resolved[0].name, "Sample Racing Game");
+    }
+
+    #[test]
+    fn missing_catalog_names_do_not_show_product_ids() {
+        let titles = vec![XCloudTitleDTO {
+            title_id: "title-123".into(),
+            product_id: "9PABCDE123".into(),
+            name: "9PABCDE123".into(),
+            ..Default::default()
+        }];
+
+        let resolved = catalog_titles(titles, Vec::new());
+        assert_eq!(resolved[0].name, "Xbox game");
     }
 }
