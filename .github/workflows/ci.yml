@@ -55,6 +55,11 @@ jobs:
             target
           key: ipk-${{ hashFiles('docker/Dockerfile', 'Cargo.lock') }}
           restore-keys: ipk-${{ hashFiles('docker/Dockerfile') }}
+                - name: Fetch OpenXCloud Backend
+        run: |
+          git clone --depth 1 https://github.com /tmp/openxcloud
+          ls -la /tmp/openxcloud/crates
+
       - run: scripts/build-ipk.sh
       - uses: actions/upload-artifact@v4
         with:
