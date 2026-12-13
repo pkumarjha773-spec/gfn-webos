@@ -11,5 +11,10 @@
   "nativeLifeCycleInterfaceVersion": 2,
   "handlesRelaunch": false,
   "transparent": true,
-  "requiredMemory": 90
+  "requiredMemory": 90,
+  "requiredPermissions": [
+    "internet",
+    "media.operation",
+    "media.query"
+  ]
 }

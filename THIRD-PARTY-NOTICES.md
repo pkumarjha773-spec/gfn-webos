@@ -27,7 +27,7 @@ The Xbox Cloud Gaming integration builds the API, protocol, stream and WebRTC cr
 [OpenXCloud](https://github.com/shyim/openxcloud), pinned to
 `01383da10d3515b88a28f3ec14eb087a70189bcb`. The build script applies
 `patches/openxcloud-webos.patch` to make its desktop audio output optional; this app sends decoded
-audio to SDL2 instead. See the pinned checkout's `LICENSE`.
+Opus PCM to NDL DirectMedia instead. See the pinned checkout's `LICENSE`.
 
 ## moonlight-tv (GPL-3.0) / ss4s (LGPL-3.0)
 

@@ -37,9 +37,8 @@ the TV's hardware decoder, and has a UI made for the remote and game controllers
   - its notes on the remote's colour-key codes and on how webOS allocates decoder resources.
 - **[OpenXCloud](https://github.com/shyim/openxcloud)** (GPL-3.0), pinned by the build script.
   The app uses its Microsoft device-code authentication, xCloud API, WebRTC media pipeline and
-  Opus decoder.
-  Its desktop UI, GPU and audio-output crates are not included; Xbox video goes to Starfish/NDL,
-  and audio uses this app's SDL2 output.
+  Opus decoder. Its desktop UI, GPU and audio-output crates are not included; Xbox H.264 and
+  decoded PCM go directly to webOS 4 NDL DirectMedia.
 - **[moonlight-tv](https://github.com/mariotaku/moonlight-tv)** and its media layer
   [ss4s](https://github.com/mariotaku/ss4s). Its code isn't vendored, but we follow it closely:
   - the Starfish settings that bring latency down: the `WEBRTC` contents type, timestamps from
@@ -89,8 +88,9 @@ This repository adds the TV side:
 
 **Xbox Cloud Gaming**
 - Microsoft device-code sign-in and the account's cloud-game list.
-- 720p WebRTC streams, with H.264 frames sent to the TV's NDL/Starfish decoder and decoded Opus
-  audio sent to SDL2.
+- Catalog-enriched human-readable game titles.
+- 720p60 WebRTC streams, with H.264 frames and decoded Opus PCM sent to the TV's NDL DirectMedia
+  v1 video and audio APIs.
 - Gamepad and keyboard input without a browser or desktop rendering stack.
 
 **Updates**
