@@ -28,6 +28,7 @@ mod screensaver;
 mod session;
 mod settings;
 mod ui;
+mod xbox;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,6 +52,7 @@ pub enum Update {
     Account(account::Progress),
     Art { url: String, pixels: Option<art::Pixels> },
     Bluetooth(bluetooth::Snapshot),
+    Xbox(xbox::Progress),
     /// Published releases newer than this build, newest first.
     Releases(Vec<release::Release>),
     Session(session::Progress),
@@ -222,7 +224,7 @@ fn run(args: &[String]) -> Result<(), String> {
             None
         }
     };
-    let (backend, frames) = backend(audio);
+    let (backend, frames) = backend(audio.clone());
     let runtime = create_runtime(Arc::new(backend));
     let mut input = InputCapture::new(runtime.captured_input(), runtime.remote_cursor(), TV);
     let mut controllers: Vec<GameController> = Vec::new();
@@ -248,6 +250,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let (updates_tx, updates) = channel();
     let updates_tx = Updates::new(updates_tx, Some(gfn_sdl::Waker::new(&sdl)));
+    let xbox = xbox::Handle::start(updates_tx.clone(), audio.clone(), app_id())?;
     let (art_tx, art_rx) = channel();
     let preview = flag(args, "--preview");
     match preview {
@@ -264,6 +267,7 @@ fn run(args: &[String]) -> Result<(), String> {
         updates_tx,
         art_tx,
         bluetooth,
+        xbox,
         (stream_settings, settings_path),
     );
     if let Some(screen) = preview {

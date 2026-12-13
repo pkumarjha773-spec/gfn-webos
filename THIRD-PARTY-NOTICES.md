@@ -21,6 +21,14 @@ The Opus decoder is built from the sources OpenNOW vendors
 (`vendor/OpenNOW/native/opennow-streamer/vendor/audiopus-sys`): audiopus-sys under the licence in its
 `LICENSE.md`, the Opus codec under its BSD licence in `opus/COPYING`.
 
+## OpenXCloud — GPL-3.0
+
+The Xbox Cloud Gaming integration builds the API, protocol, stream and WebRTC crates from
+[OpenXCloud](https://github.com/shyim/openxcloud), pinned to
+`01383da10d3515b88a28f3ec14eb087a70189bcb`. The build script applies
+`patches/openxcloud-webos.patch` to make its desktop audio output optional; this app sends decoded
+audio to SDL2 instead. See the pinned checkout's `LICENSE`.
+
 ## moonlight-tv (GPL-3.0) / ss4s (LGPL-3.0)
 
 The NDL video path (`crates/gfn-sink/src/ndl.rs`) follows the call sequence of

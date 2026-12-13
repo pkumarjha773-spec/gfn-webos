@@ -1,12 +1,41 @@
 #!/usr/bin/env bash
-# Builds the TV binaries (gfn-app, gfn-probe, opennow-core) and packages build/<id>_<version>_arm.ipk.
+# Builds the TV binaries and packages build/<id>_<version>_arm.ipk.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=webos-env.sh
 source "$root/scripts/webos-env.sh"
 
+openxcloud_ref="01383da10d3515b88a28f3ec14eb087a70189bcb"
+openxcloud="${OPENXCLOUD_DIR:-/tmp/openxcloud}"
+if [[ -e "$openxcloud" && ! -d "$openxcloud/.git" ]]; then
+    echo "$openxcloud exists but is not an OpenXCloud git checkout" >&2
+    exit 1
+fi
+if [[ ! -d "$openxcloud/.git" ]]; then
+    git clone --depth 1 https://github.com/shyim/openxcloud.git "$openxcloud"
+fi
+openxcloud="$(cd "$openxcloud" && pwd)"
+if [[ "$(git -C "$openxcloud" rev-parse HEAD 2>/dev/null || true)" != "$openxcloud_ref" ]]; then
+    if [[ -n "$(git -C "$openxcloud" status --porcelain 2>/dev/null)" ]]; then
+        echo "$openxcloud has local changes; refusing to switch revisions" >&2
+        exit 1
+    fi
+    git -C "$openxcloud" fetch --depth 1 origin "$openxcloud_ref"
+    git -C "$openxcloud" checkout --detach "$openxcloud_ref"
+fi
+if ! git -C "$openxcloud" apply --reverse --check "$root/patches/openxcloud-webos.patch" >/dev/null 2>&1; then
+    git -C "$openxcloud" apply --check "$root/patches/openxcloud-webos.patch"
+    git -C "$openxcloud" apply "$root/patches/openxcloud-webos.patch"
+fi
+
 cd "$root"
+mkdir -p "$root/vendor"
+if [[ -e "$root/vendor/openxcloud" && ! -L "$root/vendor/openxcloud" ]]; then
+    echo "$root/vendor/openxcloud must not be a real directory" >&2
+    exit 1
+fi
+ln -sfn "$openxcloud" "$root/vendor/openxcloud"
 cargo "+$WEBOS_RUST_TOOLCHAIN" build "${WEBOS_CARGO_ARGS[@]}" --release -p gfn-app -p gfn-probe
 
 # opennow-core is its own package in the OpenNOW submodule. Its TV flags are given here rather

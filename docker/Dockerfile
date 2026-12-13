@@ -12,7 +12,7 @@ ARG TARGETARCH
 # errors, and aws-lc calls getentropy(), which glibc 2.12's headers lack; native/compat supplies
 # it at link time.
 ARG NDK_RELEASE=webos-b17b4cc
-ARG RUST_NIGHTLY=nightly-2026-10-08
+ARG RUST_NIGHTLY=nightly-2026-12-13
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

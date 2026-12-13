@@ -1,6 +1,7 @@
 # gfn-webos
 
-An unofficial, native GeForce NOW client for LG webOS TVs. Not affiliated with NVIDIA or LG.
+An unofficial, native GeForce NOW and Xbox Cloud Gaming client for LG webOS TVs. Not affiliated
+with NVIDIA, Microsoft or LG.
 
 It runs as a native app on the TV: no browser and no Chromium. It plays the stream through
 the TV's hardware decoder, and has a UI made for the remote and game controllers.
@@ -34,6 +35,11 @@ the TV's hardware decoder, and has a UI made for the remote and game controllers
   - the `getauxval` shim for the TV's old glibc (`native/compat/getauxval.c`);
   - the device-tested Starfish load payload, which `gfn-starfish` builds from;
   - its notes on the remote's colour-key codes and on how webOS allocates decoder resources.
+- **[OpenXCloud](https://github.com/shyim/openxcloud)** (GPL-3.0), pinned by the build script.
+  The app uses its Microsoft device-code authentication, xCloud API, WebRTC media pipeline and
+  Opus decoder.
+  Its desktop UI, GPU and audio-output crates are not included; Xbox video goes to Starfish/NDL,
+  and audio uses this app's SDL2 output.
 - **[moonlight-tv](https://github.com/mariotaku/moonlight-tv)** and its media layer
   [ss4s](https://github.com/mariotaku/ss4s). Its code isn't vendored, but we follow it closely:
   - the Starfish settings that bring latency down: the `WEBRTC` contents type, timestamps from
@@ -46,6 +52,7 @@ This repository adds the TV side:
 - Bluetooth pairing through the TV's system services;
 - video output through Starfish or NDL;
 - the desktop simulator.
+- Xbox Cloud Gaming sign-in, library and stream UI.
 
 ## Features
 
@@ -79,6 +86,12 @@ This repository adds the TV side:
   display lag.
 - The stream menu: stats, the keyboard, and ending the session.
 - Recovery when another app takes the screen: the decoder is reopened when you return.
+
+**Xbox Cloud Gaming**
+- Microsoft device-code sign-in and the account's cloud-game list.
+- 720p WebRTC streams, with H.264 frames sent to the TV's NDL/Starfish decoder and decoded Opus
+  audio sent to SDL2.
+- Gamepad and keyboard input without a browser or desktop rendering stack.
 
 **Updates**
 - The version, commit and its date at the bottom of Settings.
@@ -144,6 +157,8 @@ Known problem: over Wi-Fi the stream stutters about every half-second. The netwo
   codecs the TV supports: if a stream won't start, choose another codec.
 
 **Never tried**
+- Xbox Cloud Gaming on a TV, including Microsoft sign-in, game streaming, audio/input, and actual
+  memory use. The manifest's 90 MB requirement is not a measurement of runtime memory.
 - Reopening LG's on-screen keyboard after the TV has closed it.
 - 4K and 120 fps streams.
 - Controllers other than the DualSense.
@@ -202,7 +217,9 @@ macOS and Linux both work as build hosts. You need:
   - Run its `relocate-sdk.sh` once after unpacking.
 - **Other tools:** CMake, Clang (for the TLS library's build) and Python 3.
 
-Then clone with the OpenNOW submodule and build:
+Then clone with the OpenNOW submodule and build. The build script clones the pinned OpenXCloud
+revision into `/tmp/openxcloud` and applies the webOS compatibility patch. Set `OPENXCLOUD_DIR` to
+use a different checkout location:
 
 ```sh
 git clone --recursive https://github.com/duffpl/gfn-webos.git
@@ -308,7 +325,7 @@ The app installs like any other Developer Mode app.
 
    `GFN_TV_KEY` points it at a key stored somewhere else.
 
-The app shows up in the launcher as **GFN webOS (dev)**.
+The app shows up in the launcher as **GFN webOS**.
 
 If you already use LG's webOS CLI, `ares-install build/io.github.gfnwebos_<version>_arm.ipk`
 works too. Only the script above has been used with this app.
@@ -319,5 +336,6 @@ GPL-3.0-or-later (see `LICENSE`).
 - `native/starfish.c`, `native/starfish.h` and `native/compat/getauxval.c` come from PlxNative
   (GPL-3.0-or-later).
 - OpenNOW is MIT.
+- OpenXCloud is GPL-3.0.
 
 See `THIRD-PARTY-NOTICES.md`.

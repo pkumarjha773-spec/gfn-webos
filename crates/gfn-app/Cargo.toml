@@ -14,6 +14,7 @@ sim = ["gfn-sink/sim-video"]
 
 [dependencies]
 ctrlc = "3"
+crossbeam-channel = "0.5"
 fontdue = "0.9"
 gfn-core-client = { path = "../gfn-core-client" }
 gfn-input = { path = "../gfn-input" }
@@ -29,9 +30,14 @@ qrcodegen = "1.8"
 # Only for the bundled icons, so no text, fonts or embedded images.
 resvg = { version = "0.48", default-features = false }
 serde_json = "1"
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
 # The release check. Shares the rustls (ring) build the streamer already links; brings its own
 # root certificates rather than trusting a TV's CA store from its firmware's year.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+xcloud-api = { path = "../../vendor/openxcloud/crates/xcloud-api" }
+xcloud-proto = { path = "../../vendor/openxcloud/crates/xcloud-proto" }
+xcloud-stream = { path = "../../vendor/openxcloud/crates/xcloud-stream" }
+xcloud-webrtc = { path = "../../vendor/openxcloud/crates/xcloud-webrtc" }
 
 [build-dependencies]
 serde_json = "1"
