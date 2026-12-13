@@ -4,12 +4,12 @@
   "vendor": "gfn-webos",
   "type": "native",
   "main": "gfn-app",
-  "title": "GFN webOS (dev)",
-  "appDescription": "Unofficial GeForce NOW client - not affiliated with NVIDIA",
+  "title": "GFN webOS",
+  "appDescription": "GeForce NOW and Xbox Cloud Gaming clients",
   "icon": "icon.png",
   "iconColor": "#76b900",
   "nativeLifeCycleInterfaceVersion": 2,
   "handlesRelaunch": false,
   "transparent": true,
-  "requiredMemory": 160
+  "requiredMemory": 90
 }

@@ -21,6 +21,7 @@ use crate::release::Release;
 use crate::gfx::{Align, CANVAS_H, CANVAS_W, Icon, Painter, Rect, Rgba};
 use crate::session::{self, Profile, Stats, Takeover};
 use crate::settings::{self, StreamSettings};
+use crate::xbox::{self, Title};
 use crate::{TV, Update, Updates};
 
 mod detail;
@@ -133,6 +134,7 @@ enum Screen {
     Settings,
     Launching { title: String, status: String, queue: Option<i64> },
     Streaming { first_frame: bool, hint_until: Instant },
+    Xbox,
     Ending(String),
     Fatal,
 }
@@ -151,6 +153,8 @@ pub struct App {
     art: Sender<art::Message>,
     session: Option<session::Handle>,
     bluetooth: bluetooth::Handle,
+    xbox: xbox::Handle,
+    xbox_ui: XboxUi,
     controllers: bluetooth::Snapshot,
     controllers_focus: usize,
     stream_settings: StreamSettings,
@@ -188,6 +192,7 @@ impl App {
         updates: Updates,
         art: Sender<art::Message>,
         bluetooth: bluetooth::Handle,
+        xbox: xbox::Handle,
         (stream_settings, settings_path): (StreamSettings, PathBuf),
     ) -> Self {
         let library = Library::new(settings_path.with_file_name("library-view.json"));
@@ -205,6 +210,8 @@ impl App {
             art,
             session: None,
             bluetooth,
+            xbox,
+            xbox_ui: XboxUi::default(),
             controllers: bluetooth::Snapshot::default(),
             controllers_focus: 0,
             stream_settings,
@@ -312,11 +319,12 @@ impl App {
 
     pub fn is_streaming(&self) -> bool {
         matches!(self.screen, Screen::Streaming { .. })
+            || (matches!(self.screen, Screen::Xbox) && self.xbox_ui.streaming)
     }
 
     /// Whether game input goes to the stream (no menu over it).
     pub fn stream_has_input(&self) -> bool {
-        self.is_streaming() && self.menu.is_none()
+        matches!(self.screen, Screen::Streaming { .. }) && self.menu.is_none()
     }
 
     pub fn mark_dirty(&mut self) {
@@ -334,6 +342,9 @@ impl App {
             return;
         }
         self.quitting = true;
+        if self.xbox_ui.streaming || self.xbox_ui.launching {
+            self.xbox.stop();
+        }
         if let Some(reply) = self.takeover.take() {
             let _ = reply.send(Takeover::Cancel);
         }
@@ -370,6 +381,7 @@ impl App {
             },
             Update::Session(progress) => self.session_progress(progress, input),
             Update::Bluetooth(snapshot) => self.controllers = snapshot,
+            Update::Xbox(progress) => self.xbox_progress(progress),
             Update::Releases(releases) => {
                 self.library.set_update(!releases.is_empty());
                 if releases.is_empty() {
@@ -378,6 +390,169 @@ impl App {
                 self.releases = releases;
             }
         }
+    }
+
+    fn xbox_progress(&mut self, progress: xbox::Progress) {
+        match progress {
+            xbox::Progress::DeviceCode { code, uri } => {
+                self.xbox_ui.code = code;
+                self.xbox_ui.uri = uri;
+                self.xbox_ui.status.clear();
+            }
+            xbox::Progress::Status(status) => self.xbox_ui.status = status,
+            xbox::Progress::Library(titles) => {
+                self.xbox_ui.signed_in = true;
+                self.xbox_ui.titles = titles;
+                self.xbox_ui.selected = self
+                    .xbox_ui
+                    .selected
+                    .min(self.xbox_ui.titles.len().saturating_sub(1));
+                self.xbox_ui.status = if self.xbox_ui.titles.is_empty() {
+                    "No Xbox Cloud Gaming titles are available for this account.".into()
+                } else {
+                    format!("{} games", self.xbox_ui.titles.len())
+                };
+            }
+            xbox::Progress::Streaming(title) => {
+                if !matches!(self.screen, Screen::Xbox) || !self.xbox_ui.launching {
+                    self.xbox.stop();
+                    return;
+                }
+                self.xbox_ui.launching = false;
+                self.xbox_ui.streaming = true;
+                self.xbox_ui.first_frame = false;
+                self.xbox_ui.status = format!("Starting {title}");
+            }
+            xbox::Progress::FirstFrame => {
+                self.xbox_ui.first_frame = true;
+                self.xbox_ui.status.clear();
+            }
+            xbox::Progress::Stopped => {
+                self.xbox_ui.launching = false;
+                self.xbox_ui.streaming = false;
+                self.xbox_ui.first_frame = false;
+                self.xbox_ui.status = "Returned to the Xbox game list.".into();
+            }
+            xbox::Progress::Failed(error) => {
+                self.xbox_ui.launching = false;
+                self.xbox_ui.streaming = false;
+                self.xbox_ui.first_frame = false;
+                self.xbox_ui.status = error;
+            }
+        }
+    }
+
+    pub(super) fn open_xbox(&mut self) {
+        self.screen = Screen::Xbox;
+        if self.xbox_ui.signed_in {
+            self.xbox.sign_in();
+        } else {
+            self.xbox_ui.status = "Contacting Microsoft".into();
+            self.xbox.sign_in();
+        }
+        self.dirty = true;
+    }
+
+    fn xbox_nav(&mut self, nav: Nav) {
+        if self.xbox_ui.streaming || self.xbox_ui.launching {
+            if nav == Nav::Back {
+                self.xbox.stop();
+                self.xbox_ui.launching = false;
+                self.xbox_ui.streaming = false;
+                self.xbox_ui.first_frame = false;
+                self.xbox_ui.status = "Stopping the Xbox stream".into();
+            }
+            self.dirty = true;
+            return;
+        }
+        match nav {
+            Nav::Up => self.xbox_ui.selected = self.xbox_ui.selected.saturating_sub(1),
+            Nav::Down if !self.xbox_ui.titles.is_empty() => {
+                self.xbox_ui.selected =
+                    (self.xbox_ui.selected + 1).min(self.xbox_ui.titles.len() - 1);
+            }
+            Nav::Select if self.xbox_ui.signed_in => {
+                if let Some(title) = self.xbox_ui.titles.get(self.xbox_ui.selected).cloned() {
+                    self.xbox_ui.status = format!("Starting {}", title.name);
+                    self.xbox_ui.launching = true;
+                    self.xbox.launch(title);
+                }
+            }
+            Nav::Select if !self.xbox_ui.signed_in => self.xbox.sign_in(),
+            Nav::Back => self.screen = Screen::Library,
+            Nav::Left | Nav::Right | Nav::Down | Nav::Select => {}
+        }
+        self.dirty = true;
+    }
+
+    fn draw_xbox(&mut self, window: &mut Window) {
+        let p = &mut self.painter;
+        if self.xbox_ui.streaming {
+            if !self.xbox_ui.first_frame {
+                p.text(
+                    window,
+                    "Connecting to Xbox Cloud Gaming",
+                    CANVAS_W / 2.0,
+                    560.0,
+                    36.0,
+                    TEXT,
+                    true,
+                    Align::Center,
+                );
+            }
+            let hint = if TV {
+                "Back  Stop stream"
+            } else {
+                "Escape  Stop stream"
+            };
+            p.round_rect(window, Rect::new(40.0, 40.0, 310.0, 62.0), 16.0, [20, 22, 26, 210]);
+            p.text(window, hint, 60.0, 55.0, 26.0, TEXT, false, Align::Left);
+            return;
+        }
+
+        p.text(window, "Xbox Cloud Gaming", MARGIN, 72.0, 52.0, TEXT, true, Align::Left);
+        p.text(
+            window,
+            "Select a game to start streaming",
+            MARGIN,
+            142.0,
+            28.0,
+            DIM,
+            false,
+            Align::Left,
+        );
+        if !self.xbox_ui.signed_in {
+            p.text(window, "Sign in with your Microsoft account", MARGIN, 290.0, 40.0, TEXT, true, Align::Left);
+            p.text(window, "On another device, open:", MARGIN, 390.0, 30.0, DIM, false, Align::Left);
+            let uri = p.fit(&self.xbox_ui.uri, 34.0, true, CANVAS_W - 2.0 * MARGIN);
+            p.text(window, &uri, MARGIN, 444.0, 34.0, ACCENT, true, Align::Left);
+            if !self.xbox_ui.code.is_empty() {
+                p.text(window, "Enter this code:", MARGIN, 540.0, 30.0, DIM, false, Align::Left);
+                p.round_rect(window, Rect::new(MARGIN, 590.0, 420.0, 110.0), 16.0, PANEL);
+                p.text(window, &self.xbox_ui.code, MARGIN + 210.0, 605.0, 56.0, ACCENT, true, Align::Center);
+            }
+        } else if self.xbox_ui.titles.is_empty() {
+            p.text(window, &self.xbox_ui.status, MARGIN, 300.0, 32.0, DIM, false, Align::Left);
+        } else {
+            let start = self.xbox_ui.selected.saturating_sub(7);
+            for (row, title) in self.xbox_ui.titles.iter().enumerate().skip(start).take(10) {
+                let rect = Rect::new(MARGIN, 220.0 + (row - start) as f32 * 76.0, 1060.0, 64.0);
+                let selected = row == self.xbox_ui.selected;
+                p.round_rect(window, rect, 12.0, if selected { ACCENT } else { PANEL });
+                let color = if selected { ON_ACCENT } else { TEXT };
+                let title = p.fit(&title.name, 30.0, true, rect.w - 48.0);
+                p.text(window, &title, rect.x + 24.0, rect.y + 16.0, 30.0, color, true, Align::Left);
+            }
+        }
+        if !self.xbox_ui.status.is_empty() {
+            let status = p.fit(&self.xbox_ui.status, 26.0, false, CANVAS_W - 2.0 * MARGIN);
+            p.text(window, &status, MARGIN, 970.0, 26.0, DIM, false, Align::Left);
+        }
+        footer(p, window, if TV {
+            "Up/Down  Choose game     OK  Play     Back  GeForce NOW"
+        } else {
+            "Up/Down  Choose game     Enter  Play     Esc  GeForce NOW"
+        });
     }
 
     fn account(&mut self, progress: account::Progress) {
@@ -512,6 +687,44 @@ impl App {
 
     /// Everything but controller hot-plug and quit, which the main loop owns.
     pub fn event(&mut self, event: InputEvent, input: &mut InputCapture, window: &Window) {
+        if matches!(self.screen, Screen::Xbox) && self.xbox_ui.streaming {
+            match event {
+                InputEvent::ControllerButton { button, pressed, .. } => {
+                    self.xbox.button(button, pressed);
+                    if button == 1 && pressed {
+                        self.nav(Nav::Back);
+                    }
+                    return;
+                }
+                InputEvent::ControllerAxis { axis, value, .. } => {
+                    self.xbox.axis(axis, value);
+                    return;
+                }
+                InputEvent::FocusLost | InputEvent::Background => {
+                    self.xbox.reset_input();
+                    return;
+                }
+                InputEvent::Key { scancode, pressed, repeat, .. } if !repeat => {
+                    match scancode {
+                        SCANCODE_UP => self.xbox.button(11, pressed),
+                        SCANCODE_DOWN => self.xbox.button(12, pressed),
+                        SCANCODE_LEFT => self.xbox.button(13, pressed),
+                        SCANCODE_RIGHT => self.xbox.button(14, pressed),
+                        SCANCODE_RETURN | SCANCODE_KP_ENTER | SCANCODE_SPACE => self.xbox.button(0, pressed),
+                        SCANCODE_ESCAPE | SCANCODE_BACKSPACE => {
+                            if pressed {
+                                self.nav(Nav::Back);
+                            } else {
+                                self.xbox.button(1, false);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.stream_has_input() && self.keyboard.is_some() {
             match event {
                 InputEvent::Text(text) => input.type_text(text.as_str()),
@@ -673,6 +886,7 @@ impl App {
         }
         match &self.screen {
             Screen::Library => self.library_nav(nav),
+            Screen::Xbox => self.xbox_nav(nav),
             Screen::Controllers => self.controllers_nav(nav),
             Screen::Settings => self.settings_nav(nav),
             Screen::Launching { .. } if nav == Nav::Back => self.act(Action::EndSession),
@@ -855,6 +1069,8 @@ impl App {
         match self.screen {
             Screen::Streaming { .. } if video => window.draw_video(),
             Screen::Streaming { .. } => window.clear(CLEAR),
+            Screen::Xbox if self.xbox_ui.streaming && self.xbox_ui.first_frame => window.draw_video(),
+            Screen::Xbox if self.xbox_ui.streaming => window.clear(CLEAR),
             _ => window.clear(BACKGROUND),
         }
         self.draw_screen(window, captured);
@@ -918,6 +1134,7 @@ impl App {
                 p.text(window, "Waiting for you to sign in", 1450.0, 880.0, 26.0, DIM, false, Align::Center);
             }
             Screen::Library => self.draw_library(window),
+            Screen::Xbox => self.draw_xbox(window),
             Screen::Controllers => self.draw_controllers(window),
             Screen::Settings => self.draw_settings(window),
             Screen::Launching { title, status, queue } => {
@@ -1026,6 +1243,19 @@ struct Keyboard {
     opened: Instant,
     /// The TV has reported the panel on screen at least once.
     seen: bool,
+}
+
+#[derive(Default)]
+struct XboxUi {
+    code: String,
+    uri: String,
+    status: String,
+    titles: Vec<Title>,
+    selected: usize,
+    signed_in: bool,
+    launching: bool,
+    streaming: bool,
+    first_frame: bool,
 }
 
 impl App {

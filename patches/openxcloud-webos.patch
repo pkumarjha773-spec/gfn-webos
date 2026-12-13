@@ -1,0 +1,45 @@
+diff --git a/crates/xcloud-media/Cargo.toml b/crates/xcloud-media/Cargo.toml
+index 5db0f7d..0000000 100644
+--- a/crates/xcloud-media/Cargo.toml
++++ b/crates/xcloud-media/Cargo.toml
+@@ -12,6 +12,7 @@
+ [features]
+ default = []
+ ffmpeg = ["dep:ffmpeg-next"]
++desktop-audio = ["dep:cpal", "dep:rtrb"]
+ 
+ [dependencies]
+ ffmpeg-next = { workspace = true, optional = true }
+@@ -19,8 +20,8 @@
+ tracing = { workspace = true }
+ h264-reader = { workspace = true }
+ triple_buffer = { workspace = true }
+-opus = { workspace = true }
+-cpal = { workspace = true }
+-rtrb = { workspace = true }
++opus = { workspace = true }
++cpal = { workspace = true, optional = true }
++rtrb = { workspace = true, optional = true }
+ crossbeam-channel = { workspace = true }
+ parking_lot = { workspace = true }
+diff --git a/crates/xcloud-media/src/lib.rs b/crates/xcloud-media/src/lib.rs
+index e843c56..0000000 100644
+--- a/crates/xcloud-media/src/lib.rs
++++ b/crates/xcloud-media/src/lib.rs
+@@ -11,6 +11,7 @@
+ //! Platform code is confined to [`vt`] (macOS). Everything else compiles everywhere.
+ 
+ pub mod annexb;
++#[cfg(feature = "desktop-audio")]
+ pub mod audio_out;
+ pub mod decoder;
+ pub mod error;
+@@ -22,7 +23,8 @@
+ #[cfg(feature = "ffmpeg")]
+ pub mod ffmpeg;
+ 
++#[cfg(feature = "desktop-audio")]
+ pub use audio_out::{
+     AudioBackend, AudioCounters, AudioOutput, CpalBackend, OutputStream, PcmFormat, PcmSource,
+ };
+ pub use decoder::{FrameMailbox, FrameSink, MailboxReader, MailboxWriter, VideoDecoder};

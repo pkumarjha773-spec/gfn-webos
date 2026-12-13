@@ -30,6 +30,7 @@ const ART_MARGIN_ROWS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Header {
+    Xbox,
     /// Only while a newer release is published.
     Update,
     Settings,
@@ -37,8 +38,8 @@ pub(super) enum Header {
     Account,
 }
 
-const HEADER: [Header; 3] = [Header::Settings, Header::Controllers, Header::Account];
-const HEADER_WITH_UPDATE: [Header; 4] = [Header::Update, Header::Settings, Header::Controllers, Header::Account];
+const HEADER: [Header; 4] = [Header::Xbox, Header::Settings, Header::Controllers, Header::Account];
+const HEADER_WITH_UPDATE: [Header; 5] = [Header::Update, Header::Xbox, Header::Settings, Header::Controllers, Header::Account];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -452,13 +453,14 @@ impl App {
             .rev()
             .map(|&button| {
                 let label = match (button, self.controllers.connected()) {
+                            (Header::Xbox, _) => "Xbox".to_owned(),
                     (Header::Account, _) if self.user.is_empty() => "Account".to_owned(),
                     (Header::Account, _) => self.user.clone(),
                     (Header::Controllers, n @ 1..) => n.to_string(),
                     _ => String::new(),
                 };
                 let w = match button {
-                    Header::Account => self.painter.text_width(&label, 28.0, true) + 64.0,
+                    Header::Xbox | Header::Account => self.painter.text_width(&label, 28.0, true) + 64.0,
                     _ if label.is_empty() => 60.0,
                     _ => 60.0 + self.painter.text_width(&label, 28.0, true) + 24.0,
                 };
@@ -516,6 +518,7 @@ impl App {
 
     pub(super) fn open_header(&mut self, button: Header) {
         match button {
+            Header::Xbox => self.open_xbox(),
             Header::Settings => {
                 self.settings_focus = 0;
                 self.screen = Screen::Settings;
@@ -638,6 +641,7 @@ impl App {
         for (index, (rect, label, kind)) in header.into_iter().enumerate() {
             let focused = self.library.focus == Focus::Header(index) && !menu_open;
             match kind {
+                Header::Xbox => button(p, window, rect, &label, focused),
                 Header::Update => icon_button(p, window, rect, Icon::Update, &label, focused, ACCENT),
                 Header::Settings => icon_button(p, window, rect, Icon::Cog, &label, focused, TEXT),
                 Header::Controllers => icon_button(p, window, rect, Icon::Controller, &label, focused, TEXT),

@@ -1,4 +1,4 @@
-name: Build OpenXCloud webOS IPK
+name: Build GFN and Xbox Cloud Gaming webOS IPK
 
 on:
   workflow_dispatch:
@@ -55,14 +55,13 @@ jobs:
             target
           key: ipk-${{ hashFiles('docker/Dockerfile', 'Cargo.lock') }}
           restore-keys: ipk-${{ hashFiles('docker/Dockerfile') }}
-                - name: Fetch OpenXCloud Backend
+      - name: Fetch OpenXCloud Backend
         run: |
-          git clone --depth 1 https://github.com /tmp/openxcloud 
-          ls -la /tmp/openxcloud/crates
+          git clone --depth 1 https://github.com/shyim/openxcloud.git /tmp/openxcloud
 
       - run: scripts/build-ipk.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: openxcloud-webos-ipk
+          name: gfn-xbox-webos-ipk
           path: build/*.ipk
           if-no-files-found: error
