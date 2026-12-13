@@ -117,3 +117,6 @@ char sf_feed(const unsigned char *p, unsigned int size, long long pts, int esDat
     }
     return 'B';
 }
+int sf_callback_gate_retire(void) { return 1; }
+void sf_quarantine(void) {}
+int gfn_elog_open(const char *path) { return 1; }
