@@ -29,6 +29,7 @@ mod session;
 mod settings;
 mod ui;
 mod xbox;
+mod xbox_store;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -250,7 +251,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let (updates_tx, updates) = channel();
     let updates_tx = Updates::new(updates_tx, Some(gfn_sdl::Waker::new(&sdl)));
-    let xbox = xbox::Handle::start(updates_tx.clone(), app_id())?;
+    let xbox = xbox::Handle::start(updates_tx.clone(), app_id(), config.data_dir.clone())?;
     let (art_tx, art_rx) = channel();
     let preview = flag(args, "--preview");
     match preview {

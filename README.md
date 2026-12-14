@@ -87,10 +87,12 @@ This repository adds the TV side:
 - Recovery when another app takes the screen: the decoder is reopened when you return.
 
 **Xbox Cloud Gaming**
-- Microsoft device-code sign-in and the account's cloud-game list.
-- Catalog-enriched human-readable game titles.
+- Microsoft device-code sign-in, with refresh tokens and session data saved in the writable app
+  data directory and refreshed automatically on startup.
+- Catalog-enriched game titles, limited to entitled titles and free-to-play/ad-supported cloud
+  games.
 - 720p60 WebRTC streams, with H.264 frames and decoded Opus PCM sent to the TV's NDL DirectMedia
-  v1 video and audio APIs.
+  v1 video and audio APIs; the SDL graphics plane stays transparent so NDL video remains visible.
 - Gamepad and keyboard input without a browser or desktop rendering stack.
 
 **Updates**
@@ -157,8 +159,8 @@ Known problem: over Wi-Fi the stream stutters about every half-second. The netwo
   codecs the TV supports: if a stream won't start, choose another codec.
 
 **Never tried**
-- Xbox Cloud Gaming on a TV, including Microsoft sign-in, game streaming, audio/input, and actual
-  memory use. The manifest's 90 MB requirement is not a measurement of runtime memory.
+- The Xbox NDL transparency and first-IDR parameter-set changes on a TV; prior Xbox sign-in,
+  stream startup and audio have been reported working. Actual Xbox runtime memory is not measured.
 - Reopening LG's on-screen keyboard after the TV has closed it.
 - 4K and 120 fps streams.
 - Controllers other than the DualSense.

@@ -26,6 +26,7 @@ const BLENDMODE_BLEND: c_int = 1;
 const TEXTUREACCESS_STREAMING: c_int = 1;
 const TEXTUREACCESS_TARGET: c_int = 2;
 const AUDIO_S16LSB: u16 = 0x8010;
+const GL_ALPHA_SIZE: c_int = 3;
 
 const EVENT_QUIT: u32 = 0x100;
 const EVENT_WINDOW: u32 = 0x200;
@@ -89,6 +90,7 @@ unsafe extern "C" {
     fn SDL_Quit();
     fn SDL_GetError() -> *const c_char;
     fn SDL_SetHint(name: *const c_char, value: *const c_char) -> c_int;
+    fn SDL_GL_SetAttribute(attr: c_int, value: c_int) -> c_int;
     fn SDL_CreateWindow(title: *const c_char, x: c_int, y: c_int, w: c_int, h: c_int, flags: u32) -> *mut c_void;
     fn SDL_DestroyWindow(window: *mut c_void);
     fn SDL_CreateRenderer(window: *mut c_void, index: c_int, flags: u32) -> *mut c_void;
@@ -256,6 +258,10 @@ impl Window {
         // Only the desktop simulator is windowed; HiDPI gives it the display's full pixel density.
         let flags = if fullscreen { WINDOW_FULLSCREEN } else { WINDOW_RESIZABLE | WINDOW_ALLOW_HIGHDPI };
         unsafe {
+            // webOS composites the NDL video plane through this framebuffer's alpha channel.
+            if LG_FORK && SDL_GL_SetAttribute(GL_ALPHA_SIZE, 8) != 0 {
+                return Err(format!("SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE): {}", error()));
+            }
             let window = SDL_CreateWindow(
                 title.as_ptr(),
                 WINDOWPOS_CENTERED,

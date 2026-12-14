@@ -1458,6 +1458,7 @@ dependencies = [
 name = "gfn-app"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "crossbeam-channel",
  "ctrlc",
  "fontdue",
