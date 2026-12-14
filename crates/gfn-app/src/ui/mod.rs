@@ -1069,7 +1069,8 @@ impl App {
         match self.screen {
             Screen::Streaming { .. } if video => window.draw_video(),
             Screen::Streaming { .. } => window.clear(CLEAR),
-            Screen::Xbox if self.xbox_ui.streaming && self.xbox_ui.first_frame => window.draw_video(),
+            // Xbox video is rendered by NDL beneath this SDL window on webOS. Never draw the
+            // simulator video texture or an opaque clear over that hardware plane.
             Screen::Xbox if self.xbox_ui.streaming => window.clear(CLEAR),
             _ => window.clear(BACKGROUND),
         }
