@@ -37,6 +37,8 @@ pub enum Message {
 
 const RETRY: Duration = Duration::from_millis(750);
 const IMAGE_SERVER: &str = "img.nvidiagrid.net";
+const MICROSOFT_IMAGE_PREFIX: &str = "https://store-images.s-microsoft.com/";
+const MAX_STORE_IMAGE: u64 = 10 * 1024 * 1024;
 
 /// `url` asked of NVIDIA's image server at `width` pixels, so the TV downloads and decodes no
 /// more than it shows; the server keeps the aspect ratio. Other URLs are left as they are.
@@ -119,6 +121,14 @@ pub fn spawn(core: Arc<CoreClient>, messages: Receiver<Message>, updates: Update
                 }
             }
             let Some(job) = pending.next() else { continue };
+            if job.url.starts_with(MICROSOFT_IMAGE_PREFIX) {
+                let pixels = download_store_image(&job.url)
+                    .and_then(|bytes| decode(&bytes, &job));
+                if updates.send(Update::Art { url: job.url, pixels }).is_err() {
+                    return;
+                }
+                continue;
+            }
             let resolved = match core.request("artwork.resolve", json!({"url": job.url}), Duration::from_secs(10)) {
                 Ok(resolved) => resolved,
                 Err(error) => {
@@ -170,10 +180,42 @@ pub fn spawn_files(messages: Receiver<Message>, updates: Updates) {
 }
 
 fn load(path: &str, job: &Job) -> Option<Pixels> {
-    let decoded = match image::open(path) {
-        Ok(decoded) => decoded.to_rgba8(),
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) => {
             eprintln!("artwork {path}: {error}");
+            return None;
+        }
+    };
+    decode(&bytes, job)
+}
+
+fn download_store_image(url: &str) -> Option<Vec<u8>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .user_agent("gfn-webos Xbox artwork")
+        .build().into();
+    let mut response = match agent.get(url).call() {
+        Ok(response) => response,
+        Err(error) => {
+            eprintln!("Xbox cover {url}: {error}");
+            return None;
+        }
+    };
+    match response.body_mut().with_config().limit(MAX_STORE_IMAGE).read_to_vec() {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            eprintln!("Xbox cover {url}: {error}");
+            None
+        }
+    }
+}
+
+fn decode(bytes: &[u8], job: &Job) -> Option<Pixels> {
+    let decoded = match image::load_from_memory(bytes) {
+        Ok(decoded) => decoded.to_rgba8(),
+        Err(error) => {
+            eprintln!("artwork decode: {error}");
             return None;
         }
     };

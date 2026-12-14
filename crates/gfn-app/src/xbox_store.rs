@@ -16,6 +16,7 @@ struct State {
     lpt_token: String,
     lpt_expires_at: Option<i64>,
     stream_tokens: Value,
+    catalog: Value,
 }
 
 impl State {
@@ -29,6 +30,7 @@ impl State {
             lpt_token: value["lptToken"].as_str().unwrap_or_default().to_owned(),
             lpt_expires_at: value["lptExpiresAt"].as_i64(),
             stream_tokens: value.get("streamTokens").cloned().unwrap_or(Value::Null),
+            catalog: value.get("catalog").cloned().unwrap_or(Value::Null),
         }
     }
 
@@ -39,6 +41,7 @@ impl State {
             "lptToken": self.lpt_token,
             "lptExpiresAt": self.lpt_expires_at,
             "streamTokens": self.stream_tokens,
+            "catalog": self.catalog,
         })
     }
 }
@@ -111,6 +114,14 @@ impl PersistentTokenStore {
         change(&mut state);
         self.persist(&state)
     }
+
+    pub fn load_catalog(&self) -> Value {
+        self.lock().catalog.clone()
+    }
+
+    pub fn save_catalog(&self, catalog: Value) -> Result<()> {
+        self.update(|state| state.catalog = catalog)
+    }
 }
 
 impl TokenStore for PersistentTokenStore {
@@ -179,6 +190,7 @@ mod tests {
         let store = PersistentTokenStore::open(&path).unwrap();
         store.save_msa_token("msa").unwrap();
         store.save_refresh_token("refresh").unwrap();
+        store.save_catalog(serde_json::json!([{"id":"cloud-title","claimed":true}])).unwrap();
         store
             .save_stream_tokens(&StreamTokens {
                 xcloud_token: "cloud-token".into(),
@@ -190,6 +202,7 @@ mod tests {
         let reopened = PersistentTokenStore::open(&path).unwrap();
         assert_eq!(reopened.load_msa_token().unwrap(), "msa");
         assert_eq!(reopened.load_refresh_token().unwrap(), "refresh");
+        assert_eq!(reopened.load_catalog()[0]["claimed"], true);
         assert_eq!(
             reopened.load_stream_tokens().unwrap().xcloud_token,
             "cloud-token"

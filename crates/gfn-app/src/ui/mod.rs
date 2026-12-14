@@ -105,6 +105,9 @@ enum Action {
     ToggleStats,
     OpenKeyboard,
     EndSession,
+    XboxShowStore,
+    XboxClaim,
+    XboxExit,
     Takeover(Takeover),
     Bluetooth(Command),
     SignOut,
@@ -144,6 +147,7 @@ pub struct App {
     screen: Screen,
     menu: Option<Menu>,
     library: Library,
+    xbox_library: Library,
     core: Option<Arc<CoreClient>>,
     scope: Value,
     user: String,
@@ -155,6 +159,7 @@ pub struct App {
     bluetooth: bluetooth::Handle,
     xbox: xbox::Handle,
     xbox_ui: XboxUi,
+    pending_xbox_title: Option<Title>,
     controllers: bluetooth::Snapshot,
     controllers_focus: usize,
     stream_settings: StreamSettings,
@@ -196,11 +201,13 @@ impl App {
         (stream_settings, settings_path): (StreamSettings, PathBuf),
     ) -> Self {
         let library = Library::new(settings_path.with_file_name("library-view.json"));
+        let xbox_library = Library::new(settings_path.with_file_name("xbox-library-view.json"));
         Self {
             painter,
             screen: Screen::Starting("Starting".into()),
             menu: None,
             library,
+            xbox_library,
             core: None,
             scope: Value::Null,
             user: String::new(),
@@ -212,6 +219,7 @@ impl App {
             bluetooth,
             xbox,
             xbox_ui: XboxUi::default(),
+            pending_xbox_title: None,
             controllers: bluetooth::Snapshot::default(),
             controllers_focus: 0,
             stream_settings,
@@ -369,16 +377,25 @@ impl App {
         self.dirty = true;
         match update {
             Update::Account(progress) => self.account(progress),
-            Update::Art { url, pixels } => match pixels {
-                Some(pixels) => {
-                    self.library.pending.insert(url, pixels);
-                }
-                None => {
-                    if let Some(art @ Art::Requested) = self.library.art.get_mut(&url) {
-                        *art = Art::Missing;
+            Update::Art { url, pixels } => {
+                let library = if self.xbox_library.art.contains_key(&url)
+                    || matches!(self.screen, Screen::Xbox)
+                {
+                    &mut self.xbox_library
+                } else {
+                    &mut self.library
+                };
+                match pixels {
+                    Some(pixels) => {
+                        library.pending.insert(url, pixels);
+                    }
+                    None => {
+                        if let Some(art @ Art::Requested) = library.art.get_mut(&url) {
+                            *art = Art::Missing;
+                        }
                     }
                 }
-            },
+            }
             Update::Session(progress) => self.session_progress(progress, input),
             Update::Bluetooth(snapshot) => self.controllers = snapshot,
             Update::Xbox(progress) => self.xbox_progress(progress),
@@ -403,10 +420,24 @@ impl App {
             xbox::Progress::Library(titles) => {
                 self.xbox_ui.signed_in = true;
                 self.xbox_ui.titles = titles;
-                self.xbox_ui.selected = self
-                    .xbox_ui
-                    .selected
-                    .min(self.xbox_ui.titles.len().saturating_sub(1));
+                let games = self.xbox_ui.titles.iter().map(|title| {
+                    account::Game {
+                        app_id: Value::String(title.id.clone()),
+                        title: title.name.clone(),
+                        art: title.cover_url.clone(),
+                        genres: title.genres.clone(),
+                        search_text: format!("{} {}", title.name, title.genres.join(" ")).to_lowercase(),
+                        variants: vec![account::Variant {
+                            id: title.id.clone(),
+                            store: "XBOX".into(),
+                            selected: true,
+                            in_library: title.owned || title.claimed,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                }).collect();
+                self.xbox_library.set_games(games);
                 self.xbox_ui.status = if self.xbox_ui.titles.is_empty() {
                     "No Xbox Cloud Gaming titles are available for this account.".into()
                 } else {
@@ -455,39 +486,54 @@ impl App {
 
     fn xbox_nav(&mut self, nav: Nav) {
         if self.xbox_ui.streaming || self.xbox_ui.launching {
-            if nav == Nav::Back {
-                self.xbox.stop();
-                self.xbox_ui.launching = false;
-                self.xbox_ui.streaming = false;
-                self.xbox_ui.first_frame = false;
-                self.xbox_ui.status = "Stopping the Xbox stream".into();
-            }
-            self.dirty = true;
             return;
         }
-        match nav {
-            Nav::Up => self.xbox_ui.selected = self.xbox_ui.selected.saturating_sub(1),
-            Nav::Down if !self.xbox_ui.titles.is_empty() => {
-                self.xbox_ui.selected =
-                    (self.xbox_ui.selected + 1).min(self.xbox_ui.titles.len() - 1);
-            }
-            Nav::Select if self.xbox_ui.signed_in => {
-                if let Some(title) = self.xbox_ui.titles.get(self.xbox_ui.selected).cloned() {
-                    self.xbox_ui.status = format!("Starting {}", title.name);
-                    self.xbox_ui.launching = true;
-                    self.xbox.launch(title);
+        if nav == Nav::Select {
+            if let Some(index) = self.xbox_library.play() {
+                if let Some(title) = self.xbox_ui.titles.get(index).cloned() {
+                    if title.is_free && !title.owned && !title.claimed {
+                        self.pending_xbox_title = Some(title.clone());
+                        self.menu = Some(Menu::new(
+                            "Free-to-Play Game",
+                            format!("{} can be claimed from the Xbox Store.", title.name),
+                            vec![
+                                ("Show in Store".into(), Action::XboxShowStore),
+                                ("Claim & Play".into(), Action::XboxClaim),
+                            ],
+                            Action::CloseMenu,
+                        ));
+                    } else {
+                        self.start_xbox_title(title, false);
+                    }
                 }
+                self.dirty = true;
+                return;
             }
-            Nav::Select if !self.xbox_ui.signed_in => self.xbox.sign_in(),
-            Nav::Back => self.screen = Screen::Library,
-            Nav::Left | Nav::Right | Nav::Down | Nav::Select => {}
+        }
+        match self.xbox_library.nav(nav) {
+            library::Outcome::Nothing => {}
+            library::Outcome::Details(_) => {}
+            library::Outcome::Open(header) => self.open_header(header),
+            library::Outcome::Type => self.open_keyboard(),
+            library::Outcome::Exit => self.screen = Screen::Library,
         }
         self.dirty = true;
     }
 
+    fn start_xbox_title(&mut self, title: Title, claim: bool) {
+        self.pending_xbox_title = None;
+        self.xbox_ui.status = format!("Starting {}", title.name);
+        self.xbox_ui.launching = true;
+        if claim {
+            self.xbox.claim_and_launch(title);
+        } else {
+            self.xbox.launch(title);
+        }
+    }
+
     fn draw_xbox(&mut self, window: &mut Window) {
-        let p = &mut self.painter;
         if self.xbox_ui.streaming {
+            let p = &mut self.painter;
             if !self.xbox_ui.first_frame {
                 p.text(
                     window,
@@ -500,28 +546,14 @@ impl App {
                     Align::Center,
                 );
             }
-            let hint = if TV {
-                "Back  Stop stream"
-            } else {
-                "Escape  Stop stream"
-            };
+            let hint = "Escape + Backspace  Exit Game?";
             p.round_rect(window, Rect::new(40.0, 40.0, 310.0, 62.0), 16.0, [20, 22, 26, 210]);
             p.text(window, hint, 60.0, 55.0, 26.0, TEXT, false, Align::Left);
             return;
         }
-
-        p.text(window, "Xbox Cloud Gaming", MARGIN, 72.0, 52.0, TEXT, true, Align::Left);
-        p.text(
-            window,
-            "Select a game to start streaming",
-            MARGIN,
-            142.0,
-            28.0,
-            DIM,
-            false,
-            Align::Left,
-        );
         if !self.xbox_ui.signed_in {
+            let p = &mut self.painter;
+            p.text(window, "Xbox Cloud Gaming", MARGIN, 72.0, 52.0, TEXT, true, Align::Left);
             p.text(window, "Sign in with your Microsoft account", MARGIN, 290.0, 40.0, TEXT, true, Align::Left);
             p.text(window, "On another device, open:", MARGIN, 390.0, 30.0, DIM, false, Align::Left);
             let uri = p.fit(&self.xbox_ui.uri, 34.0, true, CANVAS_W - 2.0 * MARGIN);
@@ -531,28 +563,18 @@ impl App {
                 p.round_rect(window, Rect::new(MARGIN, 590.0, 420.0, 110.0), 16.0, PANEL);
                 p.text(window, &self.xbox_ui.code, MARGIN + 210.0, 605.0, 56.0, ACCENT, true, Align::Center);
             }
-        } else if self.xbox_ui.titles.is_empty() {
-            p.text(window, &self.xbox_ui.status, MARGIN, 300.0, 32.0, DIM, false, Align::Left);
-        } else {
-            let start = self.xbox_ui.selected.saturating_sub(7);
-            for (row, title) in self.xbox_ui.titles.iter().enumerate().skip(start).take(10) {
-                let rect = Rect::new(MARGIN, 220.0 + (row - start) as f32 * 76.0, 1060.0, 64.0);
-                let selected = row == self.xbox_ui.selected;
-                p.round_rect(window, rect, 12.0, if selected { ACCENT } else { PANEL });
-                let color = if selected { ON_ACCENT } else { TEXT };
-                let title = p.fit(&title.name, 30.0, true, rect.w - 48.0);
-                p.text(window, &title, rect.x + 24.0, rect.y + 16.0, 30.0, color, true, Align::Left);
-            }
+            footer(p, window, if TV { "OK  Sign in     Back  GeForce NOW" } else { "Enter  Sign in     Esc  GeForce NOW" });
+            return;
         }
-        if !self.xbox_ui.status.is_empty() {
-            let status = p.fit(&self.xbox_ui.status, 26.0, false, CANVAS_W - 2.0 * MARGIN);
-            p.text(window, &status, MARGIN, 970.0, 26.0, DIM, false, Align::Left);
+        std::mem::swap(&mut self.library, &mut self.xbox_library);
+        self.draw_library(window);
+        if !self.xbox_ui.status.is_empty()
+            && self.xbox_ui.status != format!("{} games", self.xbox_ui.titles.len())
+        {
+            let status = self.painter.fit(&self.xbox_ui.status, 20.0, false, 800.0);
+            self.painter.text(window, &status, CANVAS_W - MARGIN, 190.0, 20.0, DIM, false, Align::Right);
         }
-        footer(p, window, if TV {
-            "Up/Down  Choose game     OK  Play     Back  GeForce NOW"
-        } else {
-            "Up/Down  Choose game     Enter  Play     Esc  GeForce NOW"
-        });
+        std::mem::swap(&mut self.library, &mut self.xbox_library);
     }
 
     fn account(&mut self, progress: account::Progress) {
@@ -688,12 +710,28 @@ impl App {
     /// Everything but controller hot-plug and quit, which the main loop owns.
     pub fn event(&mut self, event: InputEvent, input: &mut InputCapture, window: &Window) {
         if matches!(self.screen, Screen::Xbox) && self.xbox_ui.streaming {
+            if self.menu.is_some() {
+                match event {
+                    InputEvent::ControllerButton { button: 0, pressed: true, .. } => {
+                        self.nav(Nav::Select);
+                        return;
+                    }
+                    InputEvent::ControllerButton { button: 1, pressed: true, .. } => {
+                        self.nav(Nav::Back);
+                        return;
+                    }
+                    InputEvent::ControllerButton { .. } | InputEvent::ControllerAxis { .. } => return,
+                    InputEvent::FocusLost | InputEvent::Background => {
+                        self.xbox_ui.exit_chord.reset();
+                        self.xbox.reset_input();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             match event {
                 InputEvent::ControllerButton { button, pressed, .. } => {
                     self.xbox.button(button, pressed);
-                    if button == 1 && pressed {
-                        self.nav(Nav::Back);
-                    }
                     return;
                 }
                 InputEvent::ControllerAxis { axis, value, .. } => {
@@ -701,23 +739,37 @@ impl App {
                     return;
                 }
                 InputEvent::FocusLost | InputEvent::Background => {
+                    self.xbox_ui.exit_chord.reset();
                     self.xbox.reset_input();
                     return;
                 }
-                InputEvent::Key { scancode, pressed, repeat, .. } if !repeat => {
+                InputEvent::Key { scancode, keycode, pressed, repeat, .. } => {
+                    if is_remote_back(scancode, keycode) {
+                        return;
+                    }
+                    if matches!(scancode, SCANCODE_ESCAPE | SCANCODE_BACKSPACE) {
+                        if !repeat && self.xbox_ui.exit_chord.update(scancode, pressed) {
+                            self.menu = Some(Menu::new(
+                                "Exit Game?",
+                                "Return to the Xbox Cloud Gaming library?",
+                                vec![
+                                    ("Exit to Xbox library".into(), Action::XboxExit),
+                                    ("Keep playing".into(), Action::CloseMenu),
+                                ],
+                                Action::CloseMenu,
+                            ));
+                        }
+                        return;
+                    }
+                    if repeat {
+                        return;
+                    }
                     match scancode {
                         SCANCODE_UP => self.xbox.button(11, pressed),
                         SCANCODE_DOWN => self.xbox.button(12, pressed),
                         SCANCODE_LEFT => self.xbox.button(13, pressed),
                         SCANCODE_RIGHT => self.xbox.button(14, pressed),
                         SCANCODE_RETURN | SCANCODE_KP_ENTER | SCANCODE_SPACE => self.xbox.button(0, pressed),
-                        SCANCODE_ESCAPE | SCANCODE_BACKSPACE => {
-                            if pressed {
-                                self.nav(Nav::Back);
-                            } else {
-                                self.xbox.button(1, false);
-                            }
-                        }
                         _ => {}
                     }
                     return;
@@ -785,6 +837,14 @@ impl App {
                 self.library_typing(event);
                 return;
             }
+        }
+        if matches!(self.screen, Screen::Xbox) && self.menu.is_none() && self.keyboard.is_some() {
+            std::mem::swap(&mut self.library, &mut self.xbox_library);
+            self.library_typing(event);
+            std::mem::swap(&mut self.library, &mut self.xbox_library);
+            return;
+        }
+        if matches!(self.screen, Screen::Library | Screen::Xbox) && self.menu.is_none() && self.notes.is_none() && self.keyboard.is_none() {
             let play = match event {
                 InputEvent::Key { scancode, keycode, pressed: true, repeat: false, .. } => is_remote_key(scancode, keycode, KEYCODE_GREEN),
                 InputEvent::ControllerButton { button: 2, pressed: true, .. } => true,
@@ -899,7 +959,7 @@ impl App {
         self.dirty = true;
         self.menu = None;
         match action {
-            Action::CloseMenu => {}
+            Action::CloseMenu => self.pending_xbox_title = None,
             Action::ToggleStats => self.stats_visible = !self.stats_visible,
             Action::OpenKeyboard => self.open_keyboard(),
             Action::EndSession => {
@@ -910,6 +970,23 @@ impl App {
                 if let Some(reply) = self.takeover.take() {
                     let _ = reply.send(Takeover::Cancel);
                 }
+            }
+            Action::XboxShowStore => {
+                if let Some(title) = self.pending_xbox_title.take() {
+                    self.xbox.show_store(title);
+                }
+            }
+            Action::XboxClaim => {
+                if let Some(title) = self.pending_xbox_title.take() {
+                    self.start_xbox_title(title, true);
+                }
+            }
+            Action::XboxExit => {
+                self.xbox.stop();
+                self.xbox_ui.launching = false;
+                self.xbox_ui.streaming = false;
+                self.xbox_ui.first_frame = false;
+                self.xbox_ui.status = "Returned to the Xbox game list.".into();
             }
             Action::Takeover(choice) => {
                 if let Some(reply) = self.takeover.take() {
@@ -1252,17 +1329,38 @@ struct XboxUi {
     uri: String,
     status: String,
     titles: Vec<Title>,
-    selected: usize,
     signed_in: bool,
     launching: bool,
     streaming: bool,
     first_frame: bool,
+    exit_chord: ExitChord,
+}
+
+#[derive(Default)]
+struct ExitChord {
+    escape: bool,
+    backspace: bool,
+}
+
+impl ExitChord {
+    fn update(&mut self, scancode: i32, pressed: bool) -> bool {
+        match scancode {
+            SCANCODE_ESCAPE => self.escape = pressed,
+            SCANCODE_BACKSPACE => self.backspace = pressed,
+            _ => return false,
+        }
+        pressed && self.escape && self.backspace
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 impl App {
     /// For the game during a stream, or for the library's search field.
     fn open_keyboard(&mut self) {
-        if self.keyboard.is_some() || !(self.is_streaming() || matches!(self.screen, Screen::Library)) {
+        if self.keyboard.is_some() || !(self.is_streaming() || matches!(self.screen, Screen::Library | Screen::Xbox) && !self.xbox_ui.streaming) {
             return;
         }
         println!("keyboard: open (screen keyboard support={})", gfn_sdl::has_screen_keyboard());
@@ -1697,6 +1795,28 @@ fn exit_menu() -> Menu {
         vec![("Exit".into(), Action::Exit), ("Cancel".into(), Action::CloseMenu)],
         Action::CloseMenu,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xbox_exit_chord_requires_both_keys_and_resets_on_release() {
+        let mut chord = ExitChord::default();
+        assert!(!chord.update(SCANCODE_ESCAPE, true));
+        assert!(chord.update(SCANCODE_BACKSPACE, true));
+        assert!(!chord.update(SCANCODE_BACKSPACE, false));
+        assert!(!chord.update(SCANCODE_ESCAPE, true));
+    }
+
+    #[test]
+    fn xbox_exit_chord_resets_after_focus_loss() {
+        let mut chord = ExitChord::default();
+        assert!(!chord.update(SCANCODE_ESCAPE, true));
+        chord.reset();
+        assert!(!chord.update(SCANCODE_BACKSPACE, true));
+    }
 }
 
 /// The statistics panel's rows: label, value, and whether the value is worth a warning colour.
