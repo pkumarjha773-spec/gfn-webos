@@ -305,7 +305,11 @@ fn services(runtime: &tokio::runtime::Runtime, data_dir: &std::path::Path) -> Re
     })
 }
 
-fn create_controller(services: &Services) -> Result<Arc<StreamController>, String> {
+fn create_controller(
+    runtime: &tokio::runtime::Runtime,
+    services: &Services,
+) -> Result<Arc<StreamController>, String> {
+    let _runtime_guard = runtime.enter();
     let transport = Arc::new(
         WebRtcTransport::try_new().map_err(|error| format!("Starting Xbox WebRTC: {error}"))?,
     );
@@ -426,7 +430,7 @@ fn process_command(
                 return;
             }
             if services.controller.is_none() {
-                match create_controller(services) {
+                match create_controller(runtime, services) {
                     Ok(controller) => services.controller = Some(controller),
                     Err(error) => {
                         publish(updates, Progress::Failed(error));
