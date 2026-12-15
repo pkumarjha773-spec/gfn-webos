@@ -66,7 +66,7 @@ enum Sort {
 
 /// What a press on the library asks the app to do.
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome {
+pub(super) enum Outcome {
     Nothing,
     /// The game at this position in `Library::games`.
     Details(usize),
@@ -201,7 +201,7 @@ impl Library {
 
     /// The game a Play press starts: the one whose details are open, or the selected tile while
     /// the grid has focus.
-    fn play(&self) -> Option<usize> {
+    pub(super) fn play(&self) -> Option<usize> {
         if let Some(detail) = &self.detail {
             return Some(detail.game);
         }
@@ -223,7 +223,7 @@ impl Library {
         }
     }
 
-    fn nav(&mut self, nav: Nav) -> Outcome {
+    pub(super) fn nav(&mut self, nav: Nav) -> Outcome {
         if let Some(row) = self.genre_menu {
             let rows = self.genre_rows();
             match nav {
@@ -288,7 +288,7 @@ impl Library {
         Outcome::Nothing
     }
 
-    fn hint(&self, typing: bool) -> &'static str {
+    pub(super) fn hint(&self, typing: bool) -> &'static str {
         if typing {
             return if TV { "Type to search     Back  Done" } else { "Type to search     Enter  Done" };
         }
@@ -404,6 +404,10 @@ impl App {
 
     /// Green on the remote, or X / Square on a controller.
     pub(super) fn library_play(&mut self) {
+        if matches!(self.screen, Screen::Xbox) {
+            self.xbox_nav(Nav::Select);
+            return;
+        }
         if let Some(index) = self.library.play() {
             self.launch_library_game(index);
         }
@@ -627,6 +631,7 @@ impl App {
 
     pub(super) fn draw_library(&mut self, window: &mut Window) {
         self.upload_art(window);
+        let xbox = matches!(self.screen, Screen::Xbox);
         if self.library.detail.is_some() {
             self.draw_detail(window);
             return;
@@ -636,8 +641,13 @@ impl App {
         let tools = self.toolbar_buttons();
         let menu_open = self.library.genre_menu.is_some();
         let p = &mut self.painter;
-        p.text(window, "GeForce NOW", MARGIN, 64.0, 48.0, TEXT, true, Align::Left);
-        footer(p, window, self.library.hint(typing));
+        p.text(window, if xbox { "Xbox Cloud Gaming" } else { "GeForce NOW" }, MARGIN, 64.0, 48.0, TEXT, true, Align::Left);
+        let hint = if xbox && self.library.focus == Focus::Grid {
+            "OK  Play / Claim     Green  Play     Back  GeForce NOW"
+        } else {
+            self.library.hint(typing)
+        };
+        footer(p, window, hint);
         for (index, (rect, label, kind)) in header.into_iter().enumerate() {
             let focused = self.library.focus == Focus::Header(index) && !menu_open;
             match kind {
@@ -671,8 +681,8 @@ impl App {
             p.text(window, &count, CANVAS_W - MARGIN, text_top(bar, TOOL_SIZE), TOOL_SIZE, DIM, false, Align::Right);
         }
         if total == 0 {
-            p.text(window, "Your library is empty", CANVAS_W / 2.0, 440.0, 44.0, TEXT, true, Align::Center);
-            p.text(window, "Add games at play.geforcenow.com and they will show up here.", CANVAS_W / 2.0, 510.0, 30.0, DIM, false, Align::Center);
+            p.text(window, if xbox { "No Xbox Cloud Gaming titles found" } else { "Your library is empty" }, CANVAS_W / 2.0, 440.0, 44.0, TEXT, true, Align::Center);
+            p.text(window, if xbox { "Sign in to load your Game Pass and free-to-play games." } else { "Add games at play.geforcenow.com and they will show up here." }, CANVAS_W / 2.0, 510.0, 30.0, DIM, false, Align::Center);
             return;
         }
         if shown == 0 {
@@ -697,7 +707,8 @@ impl App {
             if let Some(url) = self.library.games[self.library.view[position]].art.clone() {
                 self.want_art(&url, TILE_W, TILE_H, TILE_RADIUS);
             }
-            let game = &self.library.games[self.library.view[position]];
+            let game_index = self.library.view[position];
+            let game = &self.library.games[game_index];
             let p = &mut self.painter;
             if focused {
                 p.halo(window, rect, TILE_RADIUS, 6.0, ACCENT);
@@ -711,6 +722,11 @@ impl App {
             }
             if game.hdr() {
                 hdr_badge(p, window, rect);
+            }
+            if xbox && self.xbox_ui.titles.get(game_index).is_some_and(|title| title.is_free) {
+                let badge = Rect::new(rect.x + 14.0, rect.y + 14.0, 76.0, 32.0);
+                p.round_rect(window, badge, 8.0, ACCENT);
+                p.text(window, "FREE", badge.x + badge.w / 2.0, badge.y + 6.0, 18.0, ON_ACCENT, true, Align::Center);
             }
             let title = p.fit(&game.title, 26.0, focused, TILE_W);
             p.text(window, &title, rect.x, rect.y + TILE_H + 18.0, 26.0, if focused { TEXT } else { DIM }, focused, Align::Left);

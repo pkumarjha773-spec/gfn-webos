@@ -1,14 +1,14 @@
 //! Xbox Cloud Gaming services and the TV's native media output.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-#[cfg(all(target_os = "linux", target_arch = "arm"))]
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::sync::mpsc;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
+use serde_json::{Value, json};
 use xcloud_api::auth::MicrosoftAuthService;
 use xcloud_api::catalog::{CatalogQuery, GamePassCatalogClient};
 use xcloud_api::client::XCloudApiClient;
@@ -27,11 +27,59 @@ use crate::{Update, Updates};
 use crate::xbox_store::{PersistentTokenStore, session_path};
 
 const DEVICE_LOGIN_URL: &str = "https://login.live.com/oauth20_remoteconnect.srf";
+const SIGL_GAME_PASS: &str = "af206485-e87d-4624-9007-cb7f6d0cc42e";
+const SIGL_FREE_TO_PLAY: &str = "51f14e5d-bdcb-4e04-b9cb-76e5057702df";
+const SIGL_MARKET: &str = "US";
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_CATALOG_BODY: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Title {
     pub id: String,
     pub name: String,
+    pub product_id: String,
+    pub cover_url: Option<String>,
+    pub genres: Vec<String>,
+    pub is_free: bool,
+    pub owned: bool,
+    pub claimed: bool,
+}
+
+impl Title {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "productId": self.product_id,
+            "coverUrl": self.cover_url,
+            "genres": self.genres,
+            "isFree": self.is_free,
+            "owned": self.owned,
+            "claimed": self.claimed,
+        })
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let id = value["id"].as_str()?.to_owned();
+        if id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id,
+            name: value["name"].as_str().unwrap_or("Xbox game").to_owned(),
+            product_id: value["productId"].as_str().unwrap_or_default().to_owned(),
+            cover_url: value["coverUrl"].as_str().map(str::to_owned),
+            genres: value["genres"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).map(str::to_owned).collect(),
+            is_free: value["isFree"].as_bool().unwrap_or(false),
+            owned: value["owned"].as_bool().unwrap_or(false),
+            claimed: value["claimed"].as_bool().unwrap_or(false),
+        })
+    }
+
+    fn store_url(&self) -> String {
+        format!("https://www.microsoft.com/store/productId/{}", self.product_id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +96,8 @@ pub enum Progress {
 enum Command {
     SignIn,
     Launch(Title),
+    ShowStore(Title),
+    ClaimAndLaunch(Title),
     Stop,
     ResetInput,
     Button { button: u8, pressed: bool },
@@ -79,6 +129,14 @@ impl Handle {
 
     pub fn launch(&self, title: Title) {
         let _ = self.commands.send(Command::Launch(title));
+    }
+
+    pub fn show_store(&self, title: Title) {
+        let _ = self.commands.send(Command::ShowStore(title));
+    }
+
+    pub fn claim_and_launch(&self, title: Title) {
+        let _ = self.commands.send(Command::ClaimAndLaunch(title));
     }
 
     pub fn stop(&self) {
@@ -160,6 +218,7 @@ fn run(rx: Receiver<Command>, updates: Updates, app_id: String, data_dir: PathBu
         let auth = Arc::clone(&services.auth);
         let api = Arc::clone(&services.api);
         let catalog = Arc::clone(&services.catalog);
+        let store = Arc::clone(&services.store);
         let events = events_tx.clone();
         login_task = Some(runtime.spawn(async move {
             let result = async {
@@ -172,7 +231,7 @@ fn run(rx: Receiver<Command>, updates: Updates, app_id: String, data_dir: PathBu
                     return Err("Microsoft session refresh returned no xCloud API credentials".into());
                 }
                 api.update_credentials(&host, &token);
-                load_titles(&api, &catalog).await
+                load_titles(&api, &catalog, &store).await
             }
             .await;
             let _ = events.send(WorkerEvent::SignedIn(result));
@@ -273,6 +332,7 @@ fn run(rx: Receiver<Command>, updates: Updates, app_id: String, data_dir: PathBu
 
 struct Services {
     auth: Arc<MicrosoftAuthService>,
+    store: Arc<PersistentTokenStore>,
     api: Arc<XCloudApiClient>,
     catalog: Arc<GamePassCatalogClient>,
     controller: Option<Arc<StreamController>>,
@@ -286,9 +346,9 @@ fn services(runtime: &tokio::runtime::Runtime, data_dir: &std::path::Path) -> Re
     let http: Arc<dyn HttpTransport> = Arc::new(
         ReqwestTransport::new().map_err(|error| format!("Creating Xbox HTTP client: {error}"))?,
     );
-    let store = PersistentTokenStore::open(session_path(data_dir))
-        .map_err(|error| format!("Opening persistent Xbox session: {error}"))?;
-    let auth = Arc::new(MicrosoftAuthService::new(Arc::clone(&http), Arc::new(store)));
+    let store = Arc::new(PersistentTokenStore::open(session_path(data_dir))
+        .map_err(|error| format!("Opening persistent Xbox session: {error}"))?);
+    let auth = Arc::new(MicrosoftAuthService::new(Arc::clone(&http), store.clone()));
     let api = Arc::new(XCloudApiClient::new(Arc::clone(&http)));
     let catalog = Arc::new(GamePassCatalogClient::new(Arc::clone(&http)));
     let video_tx = Arc::new(Mutex::new(None));
@@ -296,6 +356,7 @@ fn services(runtime: &tokio::runtime::Runtime, data_dir: &std::path::Path) -> Re
     drop(_entered);
     Ok(Services {
         auth,
+        store,
         api,
         catalog,
         controller: None,
@@ -379,6 +440,7 @@ fn process_command(
             let auth = Arc::clone(&services.auth);
             let api = Arc::clone(&services.api);
             let catalog = Arc::clone(&services.catalog);
+            let store = Arc::clone(&services.store);
             let updates = updates.clone();
             let events = events.clone();
             *login_task = Some(runtime.spawn(async move {
@@ -414,7 +476,7 @@ fn process_command(
                     let _ = updates.send(Update::Xbox(Progress::Status(
                         "Loading Xbox catalog titles".into(),
                     )));
-                    load_titles(&api, &catalog).await
+                    load_titles(&api, &catalog, &store).await
                 }
                 .await;
                 let _ = events.send(WorkerEvent::SignedIn(result));
@@ -422,39 +484,41 @@ fn process_command(
         }
         Command::SignIn => {}
         Command::Launch(title) => {
+            launch_title(title, runtime, services, updates, signed_in, video, app_id);
+        }
+        Command::ShowStore(title) => {
+            let worker_updates = updates.clone();
+            let spawned = thread::Builder::new()
+                .name("xbox-store".into())
+                .spawn(move || {
+                    let result = open_store(&title);
+                    let progress = match result {
+                        Ok(()) => Progress::Status("Xbox Store opened. Return here to claim and play.".into()),
+                        Err(error) => Progress::Failed(error),
+                    };
+                    publish(&worker_updates, progress);
+                });
+            if let Err(error) = spawned {
+                publish(updates, Progress::Failed(format!("Opening Xbox Store: {error}")));
+            }
+        }
+        Command::ClaimAndLaunch(mut title) => {
             if !*signed_in {
-                publish(
-                    updates,
-                    Progress::Failed("Sign in before launching a game".into()),
-                );
+                publish(updates, Progress::Failed("Sign in before launching a game".into()));
                 return;
             }
-            if services.controller.is_none() {
-                match create_controller(runtime, services) {
-                    Ok(controller) => services.controller = Some(controller),
-                    Err(error) => {
-                        publish(updates, Progress::Failed(error));
-                        return;
-                    }
-                }
+            title.claimed = true;
+            if let Some(cached) = cached_titles.iter_mut().find(|cached| cached.id == title.id) {
+                cached.claimed = true;
+            } else {
+                cached_titles.push(title.clone());
             }
-            publish(
-                updates,
-                Progress::Status(format!("Starting {}", title.name)),
-            );
-            if let Err(error) = start_video(
-                app_id,
-                updates,
-                video,
-                &services.video_tx,
-                &services.ndl_audio,
-            ) {
+            if let Err(error) = save_titles(&services.store, cached_titles.clone()) {
                 publish(updates, Progress::Failed(error));
                 return;
             }
-            if let Some(controller) = &services.controller {
-                controller.start_cloud_stream(&title.id, &title.name, "");
-            }
+            publish(updates, Progress::Library(cached_titles.clone()));
+            launch_title(title, runtime, services, updates, signed_in, video, app_id);
         }
         Command::Stop => {
             if let Some(controller) = &services.controller {
@@ -490,6 +554,57 @@ fn process_command(
     }
 }
 
+fn launch_title(
+    title: Title,
+    runtime: &tokio::runtime::Runtime,
+    services: &mut Services,
+    updates: &Updates,
+    signed_in: &bool,
+    video: &mut Option<VideoThread>,
+    app_id: &str,
+) {
+    if !*signed_in {
+        publish(updates, Progress::Failed("Sign in before launching a game".into()));
+        return;
+    }
+    if services.controller.is_none() {
+        match create_controller(runtime, services) {
+            Ok(controller) => services.controller = Some(controller),
+            Err(error) => {
+                publish(updates, Progress::Failed(error));
+                return;
+            }
+        }
+    }
+    publish(updates, Progress::Status(format!("Starting {}", title.name)));
+    if let Err(error) = start_video(app_id, updates, video, &services.video_tx, &services.ndl_audio) {
+        publish(updates, Progress::Failed(error));
+        return;
+    }
+    if let Some(controller) = &services.controller {
+        controller.start_cloud_stream(&title.id, &title.name, "");
+    }
+}
+
+fn open_store(title: &Title) -> Result<(), String> {
+    let (replies, receiver) = mpsc::channel();
+    let bus = gfn_luna::Bus::open(replies)
+        .map_err(|error| format!("Connecting to webOS to open the Xbox Store: {error}"))?;
+    let call = bus.call(
+        "luna://com.webos.applicationManager/launch",
+        &json!({
+            "id": "com.webos.app.browser",
+            "params": { "target": title.store_url() },
+        }),
+    );
+    let reply = receiver.recv_timeout(Duration::from_secs(10))
+        .map_err(|error| format!("Waiting for the Xbox Store to open: {error}"))?;
+    if reply.call != call || reply.payload["returnValue"] != true {
+        return Err(reply.payload["errorText"].as_str().unwrap_or("webOS could not open the Xbox Store").to_owned());
+    }
+    Ok(())
+}
+
 fn reset_input(input_state: &Mutex<RawGamepadState>) {
     *input_state.lock().unwrap_or_else(|e| e.into_inner()) = RawGamepadState::default();
 }
@@ -510,15 +625,46 @@ fn api_credentials(tokens: &xcloud_proto::auth_types::StreamTokens) -> (String, 
 async fn load_titles(
     api: &XCloudApiClient,
     catalog: &GamePassCatalogClient,
+    store: &PersistentTokenStore,
 ) -> Result<Vec<Title>, String> {
     let titles = api
         .get_cloud_titles()
         .await
         .map_err(|error| error.to_string())?;
-    let product_ids = titles
-        .results
-        .iter()
-        .map(|title| title.product_id.as_str())
+    let recent = match api.get_cloud_titles_mru(50).await {
+        Ok(recent) => recent.results,
+        Err(error) => {
+            eprintln!("Loading recent Xbox Cloud Gaming titles: {error}");
+            Vec::new()
+        }
+    };
+    let (game_pass_ids, free_to_play_ids) = match tokio::task::spawn_blocking(fetch_sigl_titles).await {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(error)) => {
+            eprintln!("Xbox SIGL catalog unavailable: {error}");
+            (HashSet::new(), HashSet::new())
+        }
+        Err(error) => return Err(format!("Xbox SIGL catalog task: {error}")),
+    };
+    let mut candidates: Vec<(XCloudTitleDTO, bool)> = Vec::new();
+    let mut by_title_id = HashMap::<String, usize>::new();
+    for (is_recent, dto) in recent.into_iter().map(|dto| (true, dto))
+        .chain(titles.results.into_iter().map(|dto| (false, dto)))
+    {
+        if dto.title_id.is_empty() {
+            continue;
+        }
+        if let Some(&index) = by_title_id.get(&dto.title_id) {
+            candidates[index].0.has_entitlement |= dto.has_entitlement;
+            candidates[index].1 |= is_recent;
+        } else {
+            by_title_id.insert(dto.title_id.clone(), candidates.len());
+            candidates.push((dto, is_recent));
+        }
+    }
+    let product_ids = candidates.iter().map(|(title, _)| title.product_id.as_str())
+        .chain(game_pass_ids.iter().map(String::as_str))
+        .chain(free_to_play_ids.iter().map(String::as_str))
         .filter(|id| !id.is_empty())
         .collect::<Vec<_>>();
     let products = match catalog
@@ -531,10 +677,66 @@ async fn load_titles(
             Vec::new()
         }
     };
-    Ok(catalog_titles(titles.results, products))
+    let mut dtos = Vec::with_capacity(candidates.len() + products.len());
+    let mut recent_ids = HashSet::new();
+    for (dto, is_recent) in candidates {
+        if is_recent {
+            recent_ids.insert(dto.title_id.clone());
+        }
+        dtos.push(dto);
+    }
+    let present: HashSet<String> = dtos.iter().map(|dto| dto.title_id.clone()).collect();
+    for product in &products {
+        let listed = game_pass_ids.contains(&product.product_id.to_ascii_uppercase())
+            || free_to_play_ids.contains(&product.product_id.to_ascii_uppercase());
+        if listed && !product.xcloud_title_id.is_empty() && !present.contains(&product.xcloud_title_id) {
+            dtos.push(XCloudTitleDTO {
+                title_id: product.xcloud_title_id.clone(),
+                product_id: product.product_id.clone(),
+                name: product.product_title.clone(),
+                has_entitlement: false,
+                ..Default::default()
+            });
+        }
+    }
+    let cached = store.load_catalog();
+    let cached_titles = cached.as_array().into_iter().flatten().filter_map(Title::from_json)
+        .map(|title| (title.id.clone(), title)).collect::<HashMap<_, _>>();
+    let mut listed = catalog_titles(dtos, products, &game_pass_ids, &free_to_play_ids, &cached_titles);
+    listed.sort_by_key(|title| !recent_ids.contains(&title.id));
+    save_titles(store, listed.clone())?;
+    Ok(listed)
 }
 
-fn catalog_titles(dtos: Vec<XCloudTitleDTO>, products: Vec<CatalogProduct>) -> Vec<Title> {
+fn fetch_sigl_titles() -> Result<(HashSet<String>, HashSet<String>), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(CATALOG_TIMEOUT))
+        .user_agent("gfn-webos Xbox Cloud Gaming catalog")
+        .build().into();
+    let fetch = |id: &str| -> Result<HashSet<String>, String> {
+        let url = format!("https://catalog.gamepass.com/sigls/v2?id={id}&language=en-us&market={SIGL_MARKET}");
+        let mut response = agent.get(&url).call().map_err(|error| format!("Fetching Xbox SIGL {id}: {error}"))?;
+        let body = response.body_mut().with_config().limit(MAX_CATALOG_BODY).read_to_vec()
+            .map_err(|error| format!("Reading Xbox SIGL {id}: {error}"))?;
+        parse_sigl_ids(&body).map_err(|error| format!("Parsing Xbox SIGL {id}: {error}"))
+    };
+    Ok((fetch(SIGL_GAME_PASS)?, fetch(SIGL_FREE_TO_PLAY)?))
+}
+
+fn parse_sigl_ids(body: &[u8]) -> Result<HashSet<String>, String> {
+    let value: Value = serde_json::from_slice(body).map_err(|error| error.to_string())?;
+    let entries = value.as_array().ok_or_else(|| "SIGL response was not a JSON array".to_owned())?;
+    Ok(entries.iter().filter_map(|entry| entry["id"].as_str())
+        .filter(|id| !id.is_empty()).map(str::to_ascii_uppercase).collect())
+}
+
+fn catalog_titles(
+    dtos: Vec<XCloudTitleDTO>,
+    products: Vec<CatalogProduct>,
+    game_pass_ids: &HashSet<String>,
+    free_to_play_ids: &HashSet<String>,
+    cached: &HashMap<String, Title>,
+) -> Vec<Title> {
     let by_product: HashMap<&str, &CatalogProduct> = products
         .iter()
         .filter(|product| !product.product_id.is_empty())
@@ -562,17 +764,33 @@ fn catalog_titles(dtos: Vec<XCloudTitleDTO>, products: Vec<CatalogProduct>) -> V
                         .then_some(dto.name.as_str())
                 });
             let is_free = product.is_some_and(is_free_to_play)
-                || dto.name.eq_ignore_ascii_case("fortnite");
-            if !dto.has_entitlement && !is_free {
+                || dto.name.eq_ignore_ascii_case("fortnite")
+                || product.is_some_and(|product| free_to_play_ids.contains(&product.product_id.to_ascii_uppercase()));
+            let is_game_pass = product.is_some_and(|product| game_pass_ids.contains(&product.product_id.to_ascii_uppercase()));
+            if !dto.has_entitlement && !is_free && !is_game_pass {
                 return None;
             }
             let name = name.map(str::to_owned).unwrap_or_else(|| {
                 missing_names += 1;
                 "Xbox game".to_owned()
             });
+            let product_id = product.map(|product| product.product_id.clone()).unwrap_or(dto.product_id);
+            let cover_url = product.map(|product| {
+                if !product.image_poster.url.is_empty() { product.image_poster.url.clone() }
+                else if !product.image_tile.url.is_empty() { product.image_tile.url.clone() }
+                else { product.image_titled_hero.url.clone() }
+            }).filter(|url| !url.is_empty());
+            let is_free = is_free || free_to_play_ids.contains(&product_id.to_ascii_uppercase());
+            let previous = cached.get(&dto.title_id);
             Some(Title {
                 id: dto.title_id,
                 name,
+                product_id,
+                cover_url,
+                genres: product.map(|product| product.categories.clone()).unwrap_or_default(),
+                is_free,
+                owned: dto.has_entitlement,
+                claimed: previous.is_some_and(|title| title.claimed),
             })
         })
         .collect();
@@ -580,6 +798,11 @@ fn catalog_titles(dtos: Vec<XCloudTitleDTO>, products: Vec<CatalogProduct>) -> V
         eprintln!("Xbox catalog had no display name for {missing_names} cloud title(s)");
     }
     titles
+}
+
+fn save_titles(store: &PersistentTokenStore, titles: Vec<Title>) -> Result<(), String> {
+    store.save_catalog(Value::Array(titles.iter().map(Title::to_json).collect()))
+        .map_err(|error| format!("Saving Xbox catalog to xbox-session.json: {error}"))
 }
 
 fn is_free_to_play(product: &CatalogProduct) -> bool {
@@ -913,7 +1136,7 @@ mod tests {
             ..Default::default()
         }];
 
-        let resolved = catalog_titles(titles, products);
+        let resolved = catalog_titles(titles, products, &HashSet::new(), &HashSet::new(), &HashMap::new());
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, "title-123");
         assert_eq!(resolved[0].name, "Sample Racing Game");
@@ -929,7 +1152,7 @@ mod tests {
             ..Default::default()
         }];
 
-        let resolved = catalog_titles(titles, Vec::new());
+        let resolved = catalog_titles(titles, Vec::new(), &HashSet::new(), &HashSet::new(), &HashMap::new());
         assert_eq!(resolved[0].name, "Xbox game");
     }
 
@@ -991,13 +1214,58 @@ mod tests {
             },
         ];
 
-        let listed = catalog_titles(titles, products);
+        let listed = catalog_titles(
+            titles,
+            products,
+            &HashSet::new(),
+            &HashSet::from(["FREE".to_owned()]),
+            &HashMap::new(),
+        );
         assert_eq!(
             listed.iter().map(|title| title.id.as_str()).collect::<Vec<_>>(),
             ["fortnite-id", "free-id", "owned-id"]
         );
         assert_eq!(listed[0].name, "Fortnite");
         assert_eq!(listed[1].name, "Free Game");
+        assert!(listed[1].is_free);
+    }
+
+    #[test]
+    fn sigl_parsing_normalizes_product_ids_and_ignores_invalid_entries() {
+        let ids = parse_sigl_ids(br#"[{"id":"abc123"},{"id":"XYZ789"},{"titleId":"ignored"},{"id":""}]"#).unwrap();
+        assert_eq!(ids, HashSet::from(["ABC123".to_owned(), "XYZ789".to_owned()]));
+    }
+
+    #[test]
+    fn cached_claim_status_survives_catalog_refresh() {
+        let cached = HashMap::from([("cloud-id".to_owned(), Title {
+            id: "cloud-id".into(),
+            name: "Free Game".into(),
+            product_id: "FREE".into(),
+            cover_url: None,
+            genres: vec![],
+            is_free: true,
+            owned: false,
+            claimed: true,
+        })]);
+        let listed = catalog_titles(
+            vec![XCloudTitleDTO {
+                title_id: "cloud-id".into(),
+                product_id: "FREE".into(),
+                name: "Free Game".into(),
+                ..Default::default()
+            }],
+            vec![CatalogProduct {
+                product_id: "FREE".into(),
+                xcloud_title_id: "cloud-id".into(),
+                product_title: "Free Game".into(),
+                ..Default::default()
+            }],
+            &HashSet::new(),
+            &HashSet::from(["FREE".to_owned()]),
+            &cached,
+        );
+        assert!(listed[0].claimed);
     }
 
     #[test]
