@@ -33,13 +33,16 @@ pub(super) enum Header {
     Xbox,
     /// Only while a newer release is published.
     Update,
+    Region,
     Settings,
     Controllers,
     Account,
 }
 
-const HEADER: [Header; 4] = [Header::Xbox, Header::Settings, Header::Controllers, Header::Account];
-const HEADER_WITH_UPDATE: [Header; 5] = [Header::Update, Header::Xbox, Header::Settings, Header::Controllers, Header::Account];
+const GFN_HEADER: [Header; 5] = [Header::Xbox, Header::Region, Header::Settings, Header::Controllers, Header::Account];
+const GFN_HEADER_WITH_UPDATE: [Header; 6] =
+    [Header::Update, Header::Xbox, Header::Region, Header::Settings, Header::Controllers, Header::Account];
+const XBOX_HEADER: [Header; 4] = [Header::Xbox, Header::Settings, Header::Controllers, Header::Account];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -138,7 +141,13 @@ impl Library {
     }
 
     pub(super) fn header(&self) -> &'static [Header] {
-        if self.update { &HEADER_WITH_UPDATE } else { &HEADER }
+        if self.xbox {
+            &XBOX_HEADER
+        } else if self.update {
+            &GFN_HEADER_WITH_UPDATE
+        } else {
+            &GFN_HEADER
+        }
     }
 
     /// Keeps a focused header button focused as the update button comes or goes before it.
@@ -493,14 +502,15 @@ impl App {
             .rev()
             .map(|&button| {
                 let label = match (button, self.controllers.connected()) {
-                            (Header::Xbox, _) => "Xbox".to_owned(),
+                    (Header::Xbox, _) => "Xbox".to_owned(),
+                    (Header::Region, _) => self.server_region_label(),
                     (Header::Account, _) if self.user.is_empty() => "Account".to_owned(),
                     (Header::Account, _) => self.user.clone(),
                     (Header::Controllers, n @ 1..) => n.to_string(),
                     _ => String::new(),
                 };
                 let w = match button {
-                    Header::Xbox | Header::Account => self.painter.text_width(&label, 28.0, true) + 64.0,
+                    Header::Xbox | Header::Region | Header::Account => self.painter.text_width(&label, 28.0, true) + 64.0,
                     _ if label.is_empty() => 60.0,
                     _ => 60.0 + self.painter.text_width(&label, 28.0, true) + 24.0,
                 };
@@ -566,8 +576,10 @@ impl App {
     pub(super) fn open_header(&mut self, button: Header) {
         match button {
             Header::Xbox => self.open_xbox(),
+            Header::Region => self.open_regions(),
             Header::Settings => {
                 self.settings_focus = 0;
+                self.settings_xbox = matches!(self.screen, Screen::Xbox);
                 self.screen = Screen::Settings;
             }
             Header::Controllers => self.open_controllers(),
@@ -686,7 +698,7 @@ impl App {
         let p = &mut self.painter;
         p.text(window, if xbox { "Xbox Cloud Gaming" } else { "GeForce NOW" }, MARGIN, 64.0, 48.0, TEXT, true, Align::Left);
         let hint = if xbox && self.library.focus == Focus::Grid {
-            "OK  Play / Claim     Green  Play     Back  GeForce NOW"
+            "OK  Play free game     Green  Play     Back  GeForce NOW"
         } else {
             self.library.hint(typing)
         };
@@ -696,6 +708,7 @@ impl App {
             match kind {
                 Header::Xbox => button(p, window, rect, &label, focused),
                 Header::Update => icon_button(p, window, rect, Icon::Update, &label, focused, ACCENT),
+                Header::Region => button(p, window, rect, &label, focused),
                 Header::Settings => icon_button(p, window, rect, Icon::Cog, &label, focused, TEXT),
                 Header::Controllers => icon_button(p, window, rect, Icon::Controller, &label, focused, TEXT),
                 Header::Account => button(p, window, rect, &label, focused),

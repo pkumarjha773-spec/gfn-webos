@@ -105,9 +105,9 @@ enum Action {
     ToggleStats,
     OpenKeyboard,
     EndSession,
-    XboxRefresh,
-    XboxTry,
     XboxExit,
+    SetRegion(String),
+    RegionPage(usize),
     Takeover(Takeover),
     Bluetooth(Command),
     SignOut,
@@ -130,10 +130,6 @@ impl Menu {
         Self { title: title.into(), message: message.into(), items, focus: 0, qr: None, texture: None, back }
     }
 
-    fn with_qr(mut self, url: &str) -> Self {
-        self.qr = crate::qr::pixels(url);
-        self
-    }
 }
 
 enum Screen {
@@ -166,12 +162,18 @@ pub struct App {
     bluetooth: bluetooth::Handle,
     xbox: xbox::Handle,
     xbox_ui: XboxUi,
-    pending_xbox_title: Option<Title>,
     controllers: bluetooth::Snapshot,
     controllers_focus: usize,
     stream_settings: StreamSettings,
+    xbox_stream_settings: settings::XboxStreamSettings,
     settings_path: PathBuf,
+    xbox_settings_path: PathBuf,
     settings_focus: usize,
+    settings_xbox: bool,
+    region_options: Vec<(String, String)>,
+    current_region: String,
+    current_region_loaded: bool,
+    region_page: usize,
     /// The conflict question the session thread is waiting on.
     takeover: Option<Sender<Takeover>>,
     /// The stream statistics panel; kept across sessions.
@@ -209,6 +211,10 @@ impl App {
     ) -> Self {
         let library = Library::new(settings_path.with_file_name("library-view.json"));
         let xbox_library = Library::new(settings_path.with_file_name("xbox-library-view.json"));
+        let xbox_settings_path = settings::XboxStreamSettings::path(
+            settings_path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+        );
+        let xbox_stream_settings = settings::XboxStreamSettings::load(&xbox_settings_path);
         Self {
             painter,
             screen: Screen::Starting("Starting".into()),
@@ -226,12 +232,18 @@ impl App {
             bluetooth,
             xbox,
             xbox_ui: XboxUi::default(),
-            pending_xbox_title: None,
             controllers: bluetooth::Snapshot::default(),
             controllers_focus: 0,
             stream_settings,
+            xbox_stream_settings,
             settings_path,
+            xbox_settings_path,
             settings_focus: 0,
+            settings_xbox: false,
+            region_options: Vec::new(),
+            current_region: String::new(),
+            current_region_loaded: false,
+            region_page: 0,
             takeover: None,
             stats_visible: false,
             profile: None,
@@ -406,6 +418,16 @@ impl App {
             Update::Session(progress) => self.session_progress(progress, input),
             Update::Bluetooth(snapshot) => self.controllers = snapshot,
             Update::Xbox(progress) => self.xbox_progress(progress),
+            Update::CurrentRegion(result) => match result {
+                Ok(region) if !self.current_region_loaded => {
+                    self.current_region = region;
+                    self.current_region_loaded = true;
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("loading saved GeForce NOW server region: {error}"),
+            },
+            Update::Regions(result) => self.region_options_loaded(result),
+            Update::RegionSaved(result) => self.region_saved(result),
             Update::Releases(releases) => {
                 self.library.set_update(!releases.is_empty());
                 if releases.is_empty() {
@@ -450,7 +472,7 @@ impl App {
                 self.xbox_ui.status = if self.xbox_ui.titles.is_empty() {
                     "No Xbox Cloud Gaming titles are available for this account.".into()
                 } else {
-                    format!("{} games", self.xbox_ui.titles.len())
+                    "Free-to-play games launch here; Microsoft Store claims are not supported.".into()
                 };
             }
             xbox::Progress::Streaming(title) => {
@@ -495,6 +517,177 @@ impl App {
         self.dirty = true;
     }
 
+    pub(super) fn server_region_label(&self) -> String {
+        if self.current_region.is_empty() {
+            return "Auto".into();
+        }
+        self.region_options
+            .iter()
+            .find(|(_, url)| url == &self.current_region)
+            .map_or_else(|| "Server".into(), |(name, _)| name.clone())
+    }
+
+    fn load_current_region(&self) {
+        let Some(core) = self.core.clone() else { return };
+        let updates = self.updates.clone();
+        let spawned = std::thread::Builder::new().name("gfn-current-region".into()).spawn(move || {
+            let result = core
+                .request("settings.get", serde_json::json!({}), Duration::from_secs(10))
+                .map(|settings| settings["settings"]["region"].as_str().unwrap_or_default().to_owned())
+                .map_err(|error| error.to_string());
+            let _ = updates.send(Update::CurrentRegion(result));
+        });
+        if let Err(error) = spawned {
+            eprintln!("starting saved GeForce NOW server lookup: {error}");
+        }
+    }
+
+    pub(super) fn open_regions(&mut self) {
+        self.region_page = 0;
+        let Some(core) = self.core.clone() else {
+            self.menu = Some(Menu::new("Server regions", "Sign in to GeForce NOW first.", vec![("OK".into(), Action::CloseMenu)], Action::CloseMenu));
+            return;
+        };
+        self.menu = Some(Menu::new("Server regions", "Loading available GeForce NOW regions…", vec![("Cancel".into(), Action::CloseMenu)], Action::CloseMenu));
+        let updates = self.updates.clone();
+        let spawned = std::thread::Builder::new().name("gfn-regions".into()).spawn(move || {
+            let result = core
+                .request("network.regions.list", serde_json::json!({}), Duration::from_secs(30))
+                .and_then(|response| {
+                    let regions = response["regions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|region| region["isAvailable"].as_bool().unwrap_or(true))
+                        .filter_map(|region| {
+                            let name = region["name"].as_str()?.trim();
+                            let url = region["url"].as_str()?.trim();
+                            (!name.is_empty() && !url.is_empty()).then(|| (name.to_owned(), url.to_owned()))
+                        })
+                        .collect::<Vec<_>>();
+                    if regions.is_empty() {
+                        return Err(gfn_core_client::Error::Protocol("no available server regions returned".into()));
+                    }
+                    let settings = core.request("settings.get", serde_json::json!({}), Duration::from_secs(10))?;
+                    let current = settings["settings"]["region"].as_str().unwrap_or_default().to_owned();
+                    Ok((regions, current))
+                })
+                .map_err(|error| error.to_string());
+            let _ = updates.send(Update::Regions(result));
+        });
+        if let Err(error) = spawned {
+            self.menu = Some(Menu::new(
+                "Server regions",
+                format!("Couldn't start region lookup: {error}"),
+                vec![("OK".into(), Action::CloseMenu)],
+                Action::CloseMenu,
+            ));
+        }
+    }
+
+    fn region_options_loaded(&mut self, result: Result<(Vec<(String, String)>, String), String>) {
+        if !self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.title == "Server regions" && menu.message.starts_with("Loading"))
+        {
+            return;
+        }
+        match result {
+            Ok((regions, current)) => {
+                self.region_options = regions;
+                self.current_region = current;
+                self.current_region_loaded = true;
+                self.show_region_menu();
+            }
+            Err(error) => {
+                self.menu = Some(Menu::new(
+                    "Server regions unavailable",
+                    error,
+                    vec![("OK".into(), Action::CloseMenu)],
+                    Action::CloseMenu,
+                ));
+            }
+        }
+    }
+
+    fn show_region_menu(&mut self) {
+        const PAGE_SIZE: usize = 5;
+        let start = self.region_page.saturating_mul(PAGE_SIZE);
+        let end = (start + PAGE_SIZE).min(self.region_options.len());
+        let mut items = Vec::new();
+        if self.region_page == 0 {
+            items.push(("Automatic (nearest)".into(), Action::SetRegion(String::new())));
+        } else {
+            items.push(("Previous regions".into(), Action::RegionPage(self.region_page - 1)));
+        }
+        items.extend(self.region_options[start..end].iter().map(|(name, url)| (name.clone(), Action::SetRegion(url.clone()))));
+        if end < self.region_options.len() {
+            items.push(("Next regions".into(), Action::RegionPage(self.region_page + 1)));
+        }
+        items.push(("Cancel".into(), Action::CloseMenu));
+        self.menu = Some(Menu::new(
+            "Choose GeForce NOW server",
+            format!("Current: {}. Applies to your next game.", self.server_region_label()),
+            items,
+            Action::CloseMenu,
+        ));
+    }
+
+    fn save_region(&mut self, region: String) {
+        let Some(core) = self.core.clone() else {
+            self.region_saved(Err("GeForce NOW is not signed in".into()));
+            return;
+        };
+        let Some(provider) = self.scope["providerIdpId"].as_str().map(str::to_owned) else {
+            self.region_saved(Err("The current GeForce NOW provider is unavailable".into()));
+            return;
+        };
+        self.menu = Some(Menu::new(
+            "Saving server region",
+            "This will apply to the next game you start.",
+            vec![("Cancel".into(), Action::CloseMenu)],
+            Action::CloseMenu,
+        ));
+        let updates = self.updates.clone();
+        let saved_region = region.clone();
+        let spawned = std::thread::Builder::new().name("gfn-save-region".into()).spawn(move || {
+            let result = core
+                .request(
+                    "settings.set",
+                    serde_json::json!({"key": "region", "value": region, "providerIdpId": provider}),
+                    Duration::from_secs(15),
+                )
+                .map(|_| saved_region)
+                .map_err(|error| error.to_string());
+            let _ = updates.send(Update::RegionSaved(result));
+        });
+        if let Err(error) = spawned {
+            self.region_saved(Err(format!("Couldn't start region save: {error}")));
+        }
+    }
+
+    fn region_saved(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(region) => {
+                self.current_region = region;
+                self.current_region_loaded = true;
+                self.menu = None;
+            }
+            Err(error) => {
+                if self.menu.as_ref().is_some_and(|menu| menu.title == "Saving server region") {
+                    self.menu = Some(Menu::new(
+                        "Could not save server region",
+                        error,
+                        vec![("OK".into(), Action::CloseMenu)],
+                        Action::CloseMenu,
+                    ));
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     fn xbox_nav(&mut self, nav: Nav) {
         if self.xbox_ui.streaming || self.xbox_ui.launching {
             return;
@@ -503,20 +696,14 @@ impl App {
             if let Some(index) = self.xbox_library.play() {
                 if let Some(title) = self.xbox_ui.titles.get(index).cloned() {
                     if title.is_free && !title.owned && !title.claimed {
-                        self.pending_xbox_title = Some(title.clone());
+                        self.start_xbox_title(title);
+                    } else if !title.owned && !title.claimed {
                         self.menu = Some(Menu::new(
-                            "Claim this game",
-                            format!(
-                                "Scan the code with your phone to claim {} from the Microsoft Store. This app can't complete Store claims directly. After claiming, refresh the library here.",
-                                title.name,
-                            ),
-                            vec![
-                                ("Refresh library".into(), Action::XboxRefresh),
-                                ("Try game now".into(), Action::XboxTry),
-                                ("Cancel".into(), Action::CloseMenu),
-                            ],
+                            "Game not in your library",
+                            "Only free-to-play Xbox Cloud Gaming titles can be started without an entitlement.",
+                            vec![("OK".into(), Action::CloseMenu)],
                             Action::CloseMenu,
-                        ).with_qr(&title.store_url()));
+                        ));
                     } else {
                         self.start_xbox_title(title);
                     }
@@ -536,12 +723,11 @@ impl App {
     }
 
     fn start_xbox_title(&mut self, title: Title) {
-        self.pending_xbox_title = None;
         self.xbox_ui.preparing_title = title.name.clone();
         self.xbox_ui.status = format!("Preparing {}", title.name);
         self.xbox_ui.first_frame = false;
         self.xbox_ui.launching = true;
-        self.xbox.launch(title);
+        self.xbox.launch(title, self.xbox_stream_settings.clone());
     }
 
     fn draw_xbox(&mut self, window: &mut Window) {
@@ -616,7 +802,10 @@ impl App {
                 self.screen = Screen::SignIn { code, uri, qr, texture: None };
             }
             account::Progress::SignedIn { core, user, scope, sign_out } => {
+                self.current_region.clear();
+                self.current_region_loaded = false;
                 self.core = Some(core);
+                self.load_current_region();
                 self.user = user;
                 self.scope = scope;
                 self.sign_out = Some(sign_out);
@@ -990,7 +1179,7 @@ impl App {
         self.dirty = true;
         self.menu = None;
         match action {
-            Action::CloseMenu => self.pending_xbox_title = None,
+            Action::CloseMenu => {}
             Action::ToggleStats => self.stats_visible = !self.stats_visible,
             Action::OpenKeyboard => self.open_keyboard(),
             Action::EndSession => {
@@ -1002,21 +1191,17 @@ impl App {
                     let _ = reply.send(Takeover::Cancel);
                 }
             }
-            Action::XboxRefresh => {
-                self.pending_xbox_title = None;
-                self.xbox.refresh();
-            }
-            Action::XboxTry => {
-                if let Some(title) = self.pending_xbox_title.take() {
-                    self.start_xbox_title(title);
-                }
-            }
             Action::XboxExit => {
                 self.xbox.stop();
                 self.xbox_ui.launching = false;
                 self.xbox_ui.streaming = false;
                 self.xbox_ui.first_frame = false;
                 self.xbox_ui.status = "Returned to the Xbox game list.".into();
+            }
+            Action::SetRegion(region) => self.save_region(region),
+            Action::RegionPage(page) => {
+                self.region_page = page;
+                self.show_region_menu();
             }
             Action::Takeover(choice) => {
                 if let Some(reply) = self.takeover.take() {
@@ -1088,7 +1273,7 @@ impl App {
             self.library_hover();
         }
         if matches!(self.screen, Screen::Settings) {
-            let hit = (0..SettingRow::ALL.len()).find(|&i| settings_row_rect(i).contains(x, y));
+            let hit = (0..self.setting_rows().len()).find(|&i| settings_row_rect(i).contains(x, y));
             if let Some(index) = hit.filter(|&i| i != self.settings_focus) {
                 self.settings_focus = index;
                 self.dirty = true;
@@ -1122,7 +1307,7 @@ impl App {
             return;
         }
         if matches!(self.screen, Screen::Settings) {
-            if let Some(index) = (0..SettingRow::ALL.len()).find(|&i| settings_row_rect(i).contains(x, y)) {
+            if let Some(index) = (0..self.setting_rows().len()).find(|&i| settings_row_rect(i).contains(x, y)) {
                 self.settings_focus = index;
                 let (left, right) = settings_arrow_rects(index);
                 self.settings_nav(if left.contains(x, y) {
@@ -1663,10 +1848,13 @@ enum SettingRow {
     Codec,
     Hdr,
     Player,
+    XboxResolution,
+    XboxFrameRate,
 }
 
 impl SettingRow {
-    const ALL: [Self; 6] = [Self::Resolution, Self::FrameRate, Self::Bitrate, Self::Codec, Self::Hdr, Self::Player];
+    const GFN: [Self; 6] = [Self::Resolution, Self::FrameRate, Self::Bitrate, Self::Codec, Self::Hdr, Self::Player];
+    const XBOX: [Self; 2] = [Self::XboxResolution, Self::XboxFrameRate];
 
     fn label(self) -> &'static str {
         match self {
@@ -1676,6 +1864,8 @@ impl SettingRow {
             Self::Codec => "Video codec",
             Self::Hdr => "HDR",
             Self::Player => "Video player",
+            Self::XboxResolution => "Resolution",
+            Self::XboxFrameRate => "Frame rate",
         }
     }
 
@@ -1687,6 +1877,8 @@ impl SettingRow {
             Self::Codec => "H.265 gives a sharper picture at the same bitrate; AV1 sharper still, on TVs from 2020 on. H.264 may respond a few milliseconds faster. This version does not check which codecs your TV decodes: if a stream does not start, choose another.",
             Self::Hdr => "Streams HDR10 when the game and your membership support it, and needs H.265 (turning it on selects it). Experimental on this TV.",
             Self::Player => "Starfish is the TV's media player. NDL feeds the decoder directly and may respond faster, but plays only H.264 without HDR (choosing it selects H.264). Experimental.",
+            Self::XboxResolution => "Xbox Cloud Gaming supports 720p and 1080p in this app. The requested resolution and TV decoder output are changed together.",
+            Self::XboxFrameRate => "Xbox Cloud Gaming supports up to 60 fps here. Changes apply when the next Xbox game starts.",
         }
     }
 }
@@ -1711,7 +1903,21 @@ fn settings_arrow_rects(index: usize) -> (Rect, Rect) {
 }
 
 impl App {
+    fn setting_rows(&self) -> &'static [SettingRow] {
+        if self.settings_xbox { &SettingRow::XBOX } else { &SettingRow::GFN }
+    }
+
     fn setting_value(&self, row: SettingRow) -> String {
+        if self.settings_xbox {
+            return match row {
+                SettingRow::XboxResolution => settings::XBOX_RESOLUTIONS
+                    .iter()
+                    .find(|(value, _)| *value == self.xbox_stream_settings.resolution)
+                    .map_or_else(|| self.xbox_stream_settings.resolution.clone(), |(_, label)| (*label).to_owned()),
+                SettingRow::XboxFrameRate => format!("{} fps", self.xbox_stream_settings.fps),
+                _ => String::new(),
+            };
+        }
         let s = &self.stream_settings;
         match row {
             SettingRow::Resolution => settings::RESOLUTIONS
@@ -1729,6 +1935,7 @@ impl App {
                 .iter()
                 .find(|(value, _)| *value == s.player)
                 .map_or_else(|| s.player.clone(), |(_, label)| (*label).to_owned()),
+            SettingRow::XboxResolution | SettingRow::XboxFrameRate => String::new(),
         }
     }
 
@@ -1737,6 +1944,24 @@ impl App {
         fn next<T: PartialEq + Copy>(choices: &[T], current: T, forward: bool, wrap: bool) -> T {
             let stepped = settings::step(choices, current, forward);
             if wrap && stepped == current { choices[0] } else { stepped }
+        }
+        if self.settings_xbox {
+            match row {
+                SettingRow::XboxResolution => {
+                    let values: Vec<&str> = settings::XBOX_RESOLUTIONS.iter().map(|(value, _)| *value).collect();
+                    self.xbox_stream_settings.resolution =
+                        next(&values, self.xbox_stream_settings.resolution.as_str(), forward, wrap).to_owned();
+                }
+                SettingRow::XboxFrameRate => {
+                    self.xbox_stream_settings.fps =
+                        next(&settings::XBOX_FRAME_RATES, self.xbox_stream_settings.fps, forward, wrap);
+                }
+                _ => return,
+            }
+            if let Err(error) = self.xbox_stream_settings.save(&self.xbox_settings_path) {
+                eprintln!("saving Xbox Cloud Gaming settings: {error}");
+            }
+            return;
         }
         let s = &mut self.stream_settings;
         match row {
@@ -1769,6 +1994,7 @@ impl App {
                     s.hdr = false;
                 }
             }
+            SettingRow::XboxResolution | SettingRow::XboxFrameRate => return,
         }
         if let Err(error) = self.stream_settings.save(&self.settings_path) {
             eprintln!("saving settings: {error}");
@@ -1776,24 +2002,26 @@ impl App {
     }
 
     fn settings_nav(&mut self, nav: Nav) {
-        let row = SettingRow::ALL[self.settings_focus.min(SettingRow::ALL.len() - 1)];
+        let rows = self.setting_rows();
+        let row = rows[self.settings_focus.min(rows.len() - 1)];
         match nav {
             Nav::Up => self.settings_focus = self.settings_focus.saturating_sub(1),
-            Nav::Down => self.settings_focus = (self.settings_focus + 1).min(SettingRow::ALL.len() - 1),
+            Nav::Down => self.settings_focus = (self.settings_focus + 1).min(rows.len() - 1),
             Nav::Left => self.change_setting(row, false, false),
             Nav::Right => self.change_setting(row, true, false),
             Nav::Select => self.change_setting(row, true, true),
-            Nav::Back => self.screen = Screen::Library,
+            Nav::Back => self.screen = if self.settings_xbox { Screen::Xbox } else { Screen::Library },
         }
     }
 
     fn draw_settings(&mut self, window: &mut Window) {
-        let focus = self.settings_focus.min(SettingRow::ALL.len() - 1);
-        let values: Vec<String> = SettingRow::ALL.iter().map(|&row| self.setting_value(row)).collect();
+        let rows = self.setting_rows();
+        let focus = self.settings_focus.min(rows.len() - 1);
+        let values: Vec<String> = rows.iter().map(|&row| self.setting_value(row)).collect();
         let p = &mut self.painter;
-        p.text(window, "Streaming settings", MARGIN, 64.0, 48.0, TEXT, true, Align::Left);
+        p.text(window, if self.settings_xbox { "Xbox Cloud Gaming settings" } else { "GeForce NOW settings" }, MARGIN, 64.0, 48.0, TEXT, true, Align::Left);
         footer(p, window, "Left/Right  Change     Back  Done");
-        for (index, (row, value)) in SettingRow::ALL.iter().zip(&values).enumerate() {
+        for (index, (row, value)) in rows.iter().zip(&values).enumerate() {
             let rect = settings_row_rect(index);
             let focused = index == focus;
             if focused {
@@ -1808,9 +2036,14 @@ impl App {
             }
             p.text(window, value, value_x, rect.y + 24.0, 30.0, if focused { TEXT } else { DIM }, true, Align::Center);
         }
-        let help_y = settings_row_rect(SettingRow::ALL.len()).y + 20.0;
-        let used = p.paragraph(window, SettingRow::ALL[focus].help(), Rect::new(MARGIN, help_y, SETTINGS_W, 200.0), 28.0, DIM, Align::Left);
-        p.text(window, "Changes apply to the next game you start.", MARGIN, help_y + used + 30.0, 28.0, TEXT, false, Align::Left);
+        let help_y = settings_row_rect(rows.len()).y + 20.0;
+        let used = p.paragraph(window, rows[focus].help(), Rect::new(MARGIN, help_y, SETTINGS_W, 200.0), 28.0, DIM, Align::Left);
+        let apply_text = if self.settings_xbox {
+            "Xbox uses H.264 and the NDL player; HDR and other GFN-only controls are not available."
+        } else {
+            "Changes apply to the next GeForce NOW game you start."
+        };
+        p.text(window, apply_text, MARGIN, help_y + used + 30.0, 28.0, TEXT, false, Align::Left);
         let version = update::version_text();
         p.text(window, &version, MARGIN, 1020.0, 26.0, DIM, false, Align::Left);
         if let Some(newest) = self.releases.first() {

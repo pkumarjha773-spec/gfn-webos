@@ -81,6 +81,8 @@ This repository adds the TV side:
   - codec, HDR and video player.
 
   They are applied when the next game starts.
+- A GeForce NOW server-region selector in the library header. Region changes are saved in the core
+  and apply to the next game.
 - A stats overlay: profile, server, fps, bitrate, ping, jitter, packet loss, decode time and
   display lag.
 - The stream menu: stats, the keyboard, and ending the session.
@@ -91,9 +93,13 @@ This repository adds the TV side:
   data directory and refreshed automatically on startup.
 - Catalog-enriched game titles, limited to entitled titles and free-to-play/ad-supported cloud
   games.
-- 720p60 WebRTC streams, with H.264 frames and decoded Opus PCM sent to the TV's NDL DirectMedia
-  v1 video and audio APIs; the SDL graphics plane stays transparent so NDL video remains visible.
+- Separate Xbox streaming settings for 720p/1080p and 30/60 fps, applied to the next game. Xbox
+  streams use H.264 and NDL; GFN-only codec, HDR and player settings do not affect them.
+- WebRTC streams, with H.264 frames and decoded Opus PCM sent to the TV's NDL DirectMedia v1 video
+  and audio APIs; the SDL graphics plane stays transparent so NDL video remains visible.
 - Gamepad and keyboard input without a browser or desktop rendering stack.
+- Free-to-play cloud titles launch directly from this library. Microsoft Store ownership claims are
+  not supported by the available xCloud API, so the app does not pretend a title was claimed.
 
 **Updates**
 - The version, commit and its date at the bottom of Settings.

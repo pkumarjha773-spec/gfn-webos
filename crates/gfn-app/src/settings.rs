@@ -18,6 +18,51 @@ pub const CODECS: [(&str, &str); 3] = [("h264", "H.264"), ("h265", "H.265"), ("a
 /// The TV's video paths: Starfish (media pipeline, H.264/H.265, HDR) or NDL (direct decoder,
 /// H.264 only), which moonlight-tv uses on webOS 4 for latency.
 pub const PLAYERS: [(&str, &str); 2] = [("starfish", "Starfish"), ("ndl", "NDL (H.264 only)")];
+pub const XBOX_RESOLUTIONS: [(&str, &str); 2] = [("p720", "720p"), ("p1080", "1080p")];
+pub const XBOX_FRAME_RATES: [u32; 2] = [30, 60];
+
+/// Xbox Cloud Gaming has its own supported controls and must not inherit GFN settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XboxStreamSettings {
+    pub resolution: String,
+    pub fps: u32,
+}
+
+impl Default for XboxStreamSettings {
+    fn default() -> Self {
+        Self { resolution: "p720".into(), fps: 60 }
+    }
+}
+
+impl XboxStreamSettings {
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("xbox-stream-settings.json")
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let mut settings = Self::default();
+        let Some(stored) = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
+            return settings;
+        };
+        if let Some(resolution) = stored["resolution"].as_str().filter(|r| XBOX_RESOLUTIONS.iter().any(|(v, _)| v == r)) {
+            settings.resolution = resolution.to_owned();
+        }
+        if let Some(fps) = stored["fps"].as_u64().and_then(|f| u32::try_from(f).ok()).filter(|f| XBOX_FRAME_RATES.contains(f)) {
+            settings.fps = fps;
+        }
+        settings
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&json!({"resolution": self.resolution, "fps": self.fps}))
+            .map_err(|error| error.to_string())?;
+        std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        if self.resolution == "p1080" { (1920, 1080) } else { (1280, 720) }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamSettings {
@@ -148,5 +193,19 @@ mod tests {
         assert_eq!(step(&BITRATES, 75, true), 75);
         assert_eq!(step(&BITRATES, 10, false), 10);
         assert_eq!(step(&BITRATES, 20, true), 25);
+    }
+
+    #[test]
+    fn xbox_settings_round_trip_and_reject_unsupported_values() {
+        let dir = std::env::temp_dir().join(format!("gfn-xbox-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = XboxStreamSettings::path(&dir);
+        let chosen = XboxStreamSettings { resolution: "p1080".into(), fps: 30 };
+        chosen.save(&path).unwrap();
+        assert_eq!(XboxStreamSettings::load(&path), chosen);
+
+        std::fs::write(&path, r#"{"resolution":"p4k","fps":120}"#).unwrap();
+        assert_eq!(XboxStreamSettings::load(&path), XboxStreamSettings::default());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

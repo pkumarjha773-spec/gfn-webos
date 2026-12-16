@@ -22,6 +22,7 @@ use xcloud_stream::pipeline::{AuSink, NativeMediaPipeline};
 use xcloud_webrtc::native::WebRtcTransport;
 use xcloud_webrtc::{ConfigurableMediaSink, MediaSink, Transport};
 
+use crate::settings::XboxStreamSettings;
 use crate::{Update, Updates};
 use crate::xbox_store::{PersistentTokenStore, session_path};
 
@@ -76,10 +77,6 @@ impl Title {
                 && value["owned"].as_bool().unwrap_or(false),
         })
     }
-
-    pub(super) fn store_url(&self) -> String {
-        format!("https://www.microsoft.com/store/productId/{}", self.product_id)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,8 +92,7 @@ pub enum Progress {
 
 enum Command {
     SignIn,
-    Refresh,
-    Launch(Title),
+    Launch(Title, XboxStreamSettings),
     Stop,
     ResetInput,
     Button { button: u8, pressed: bool },
@@ -126,12 +122,8 @@ impl Handle {
         let _ = self.commands.send(Command::SignIn);
     }
 
-    pub fn launch(&self, title: Title) {
-        let _ = self.commands.send(Command::Launch(title));
-    }
-
-    pub fn refresh(&self) {
-        let _ = self.commands.send(Command::Refresh);
+    pub fn launch(&self, title: Title, settings: XboxStreamSettings) {
+        let _ = self.commands.send(Command::Launch(title, settings));
     }
 
     pub fn stop(&self) {
@@ -375,6 +367,7 @@ fn services(runtime: &tokio::runtime::Runtime, data_dir: &std::path::Path) -> Re
 fn create_controller(
     runtime: &tokio::runtime::Runtime,
     services: &Services,
+    stream_settings: &XboxStreamSettings,
 ) -> Result<Arc<StreamController>, String> {
     let _runtime_guard = runtime.enter();
     let transport = Arc::new(
@@ -410,8 +403,8 @@ fn create_controller(
     transport.set_configurable_media_sink(Box::new(PipelineAdapter(pipeline)));
 
     let mut settings = StreamSettings::default();
-    settings.resolution_profile = "p720".to_owned();
-    settings.preferred_frame_rate = 60;
+    settings.resolution_profile.clone_from(&stream_settings.resolution);
+    settings.preferred_frame_rate = stream_settings.fps;
     StreamController::new(
         Some(Arc::clone(&services.auth)),
         Some(Arc::clone(&services.api)),
@@ -490,26 +483,8 @@ fn process_command(
             }));
         }
         Command::SignIn => {}
-        Command::Refresh if *signed_in => {
-            if login_task.is_some() {
-                publish(updates, Progress::Status("Xbox library refresh is already in progress".into()));
-            } else {
-                publish(updates, Progress::Status("Refreshing Xbox library".into()));
-                let api = Arc::clone(&services.api);
-                let catalog = Arc::clone(&services.catalog);
-                let store = Arc::clone(&services.store);
-                let events = events.clone();
-                *login_task = Some(runtime.spawn(async move {
-                    let result = load_titles(&api, &catalog, &store).await;
-                    let _ = events.send(WorkerEvent::SignedIn(result));
-                }));
-            }
-        }
-        Command::Refresh => {
-            publish(updates, Progress::Failed("Sign in before refreshing the Xbox library".into()));
-        }
-        Command::Launch(title) => {
-            launch_title(title, runtime, services, updates, signed_in, video, app_id);
+        Command::Launch(title, stream_settings) => {
+            launch_title(title, stream_settings, runtime, services, updates, signed_in, video, app_id);
         }
         Command::Stop => {
             *stop_requested |= services.controller.as_ref().is_some_and(|controller| controller.active());
@@ -548,6 +523,7 @@ fn process_command(
 
 fn launch_title(
     title: Title,
+    stream_settings: XboxStreamSettings,
     runtime: &tokio::runtime::Runtime,
     services: &mut Services,
     updates: &Updates,
@@ -560,7 +536,7 @@ fn launch_title(
         return;
     }
     if services.controller.is_none() {
-        match create_controller(runtime, services) {
+        match create_controller(runtime, services, &stream_settings) {
             Ok(controller) => services.controller = Some(controller),
             Err(error) => {
                 publish(updates, Progress::Failed(error));
@@ -568,8 +544,16 @@ fn launch_title(
             }
         }
     }
+    if let Some(controller) = &services.controller {
+        let mut current = controller.settings();
+        current.resolution_profile.clone_from(&stream_settings.resolution);
+        current.preferred_frame_rate = stream_settings.fps;
+        controller.set_settings(current);
+        controller.apply_settings();
+    }
     publish(updates, Progress::Status(format!("Starting {}", title.name)));
-    if let Err(error) = start_video(app_id, updates, video, &services.video_tx, &services.ndl_audio) {
+    let (width, height) = stream_settings.dimensions();
+    if let Err(error) = start_video(app_id, width, height, updates, video, &services.video_tx, &services.ndl_audio) {
         publish(updates, Progress::Failed(error));
         return;
     }
@@ -958,6 +942,8 @@ struct VideoThread {
 
 fn start_video(
     app_id: &str,
+    width: u32,
+    height: u32,
     updates: &Updates,
     video: &mut Option<VideoThread>,
     video_tx: &Arc<Mutex<Option<Sender<VideoCommand>>>>,
@@ -976,7 +962,7 @@ fn start_video(
         let join = thread::Builder::new()
             .name("xcloud-ndl-media".into())
             .spawn(move || {
-                let mut video = match gfn_sink::ndl::NdlDirectVideo::open(&app_id, 1280, 720) {
+                let mut video = match gfn_sink::ndl::NdlDirectVideo::open(&app_id, width, height) {
                     Ok(video) => video,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
@@ -1031,7 +1017,7 @@ fn start_video(
     }
     #[cfg(not(all(target_os = "linux", target_arch = "arm")))]
     {
-        let _ = (app_id, updates, video, video_tx, ndl_audio);
+        let _ = (app_id, width, height, updates, video, video_tx, ndl_audio);
         Err("Xbox Cloud Gaming video output is only available on the webOS TV target".into())
     }
 }
