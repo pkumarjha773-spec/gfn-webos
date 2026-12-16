@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::sync::mpsc;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use serde_json::{Value, json};
@@ -73,11 +72,12 @@ impl Title {
                 .filter_map(Value::as_str).map(str::to_owned).collect(),
             is_free: value["isFree"].as_bool().unwrap_or(false),
             owned: value["owned"].as_bool().unwrap_or(false),
-            claimed: value["claimed"].as_bool().unwrap_or(false),
+            claimed: value["claimed"].as_bool().unwrap_or(false)
+                && value["owned"].as_bool().unwrap_or(false),
         })
     }
 
-    fn store_url(&self) -> String {
+    pub(super) fn store_url(&self) -> String {
         format!("https://www.microsoft.com/store/productId/{}", self.product_id)
     }
 }
@@ -95,9 +95,8 @@ pub enum Progress {
 
 enum Command {
     SignIn,
+    Refresh,
     Launch(Title),
-    ShowStore(Title),
-    ClaimAndLaunch(Title),
     Stop,
     ResetInput,
     Button { button: u8, pressed: bool },
@@ -131,12 +130,8 @@ impl Handle {
         let _ = self.commands.send(Command::Launch(title));
     }
 
-    pub fn show_store(&self, title: Title) {
-        let _ = self.commands.send(Command::ShowStore(title));
-    }
-
-    pub fn claim_and_launch(&self, title: Title) {
-        let _ = self.commands.send(Command::ClaimAndLaunch(title));
+    pub fn refresh(&self) {
+        let _ = self.commands.send(Command::Refresh);
     }
 
     pub fn stop(&self) {
@@ -282,6 +277,7 @@ fn run(rx: Receiver<Command>, updates: Updates, app_id: String, data_dir: PathBu
         while let Ok(event) = events_rx.try_recv() {
             match event {
                 WorkerEvent::SignedIn(Ok(titles)) => {
+                    login_task = None;
                     signed_in = true;
                     cached_titles.clone_from(&titles);
                     publish(&updates, Progress::Library(titles));
@@ -494,41 +490,25 @@ fn process_command(
             }));
         }
         Command::SignIn => {}
-        Command::Launch(title) => {
-            launch_title(title, runtime, services, updates, signed_in, video, app_id);
-        }
-        Command::ShowStore(title) => {
-            let worker_updates = updates.clone();
-            let spawned = thread::Builder::new()
-                .name("xbox-store".into())
-                .spawn(move || {
-                    let result = open_store(&title);
-                    let progress = match result {
-                        Ok(()) => Progress::Status("Xbox Store opened. Return here to claim and play.".into()),
-                        Err(error) => Progress::Failed(error),
-                    };
-                    publish(&worker_updates, progress);
-                });
-            if let Err(error) = spawned {
-                publish(updates, Progress::Failed(format!("Opening Xbox Store: {error}")));
-            }
-        }
-        Command::ClaimAndLaunch(mut title) => {
-            if !*signed_in {
-                publish(updates, Progress::Failed("Sign in before launching a game".into()));
-                return;
-            }
-            title.claimed = true;
-            if let Some(cached) = cached_titles.iter_mut().find(|cached| cached.id == title.id) {
-                cached.claimed = true;
+        Command::Refresh if *signed_in => {
+            if login_task.is_some() {
+                publish(updates, Progress::Status("Xbox library refresh is already in progress".into()));
             } else {
-                cached_titles.push(title.clone());
+                publish(updates, Progress::Status("Refreshing Xbox library".into()));
+                let api = Arc::clone(&services.api);
+                let catalog = Arc::clone(&services.catalog);
+                let store = Arc::clone(&services.store);
+                let events = events.clone();
+                *login_task = Some(runtime.spawn(async move {
+                    let result = load_titles(&api, &catalog, &store).await;
+                    let _ = events.send(WorkerEvent::SignedIn(result));
+                }));
             }
-            if let Err(error) = save_titles(&services.store, cached_titles.clone()) {
-                publish(updates, Progress::Failed(error));
-                return;
-            }
-            publish(updates, Progress::Library(cached_titles.clone()));
+        }
+        Command::Refresh => {
+            publish(updates, Progress::Failed("Sign in before refreshing the Xbox library".into()));
+        }
+        Command::Launch(title) => {
             launch_title(title, runtime, services, updates, signed_in, video, app_id);
         }
         Command::Stop => {
@@ -596,25 +576,6 @@ fn launch_title(
     if let Some(controller) = &services.controller {
         controller.start_cloud_stream(&title.id, &title.name, "");
     }
-}
-
-fn open_store(title: &Title) -> Result<(), String> {
-    let (replies, receiver) = mpsc::channel();
-    let bus = gfn_luna::Bus::open(replies)
-        .map_err(|error| format!("Connecting to webOS to open the Xbox Store: {error}"))?;
-    let call = bus.call(
-        "luna://com.webos.applicationManager/launch",
-        &json!({
-            "id": "com.webos.app.browser",
-            "params": { "target": title.store_url() },
-        }),
-    );
-    let reply = receiver.recv_timeout(Duration::from_secs(10))
-        .map_err(|error| format!("Waiting for the Xbox Store to open: {error}"))?;
-    if reply.call != call || reply.payload["returnValue"] != true {
-        return Err(reply.payload["errorText"].as_str().unwrap_or("webOS could not open the Xbox Store").to_owned());
-    }
-    Ok(())
 }
 
 fn reset_input(input_state: &Mutex<RawGamepadState>) {
@@ -714,11 +675,11 @@ async fn load_titles(
     let cached = store.load_catalog();
     let cached_titles = cached.as_array().into_iter().flatten().filter_map(Title::from_json)
         .map(|title| (title.id.clone(), title)).collect::<HashMap<_, _>>();
-    let mut listed = catalog_titles(dtos, products, &game_pass_ids, &free_to_play_ids, &cached_titles);
+    let mut listed = catalog_titles(dtos, products, &game_pass_ids, &free_to_play_ids);
     let mut listed_ids = listed.iter().map(|title| title.id.clone()).collect::<HashSet<_>>();
-    for title in cached_titles.values() {
-        if listed_ids.insert(title.id.clone()) {
-            listed.push(title.clone());
+    for cached_title in cached_titles.values() {
+        if listed_ids.insert(cached_title.id.clone()) {
+            listed.push(cached_title.clone());
         }
     }
     listed.sort_by_key(|title| !recent_ids.contains(&title.id));
@@ -753,7 +714,6 @@ fn catalog_titles(
     products: Vec<CatalogProduct>,
     game_pass_ids: &HashSet<String>,
     free_to_play_ids: &HashSet<String>,
-    cached: &HashMap<String, Title>,
 ) -> Vec<Title> {
     let by_product: HashMap<&str, &CatalogProduct> = products
         .iter()
@@ -799,7 +759,6 @@ fn catalog_titles(
                 else { product.image_titled_hero.url.clone() }
             }).filter(|url| !url.is_empty()).map(|url| normalize_art_url(&url));
             let is_free = is_free || free_to_play_ids.contains(&product_id.to_ascii_uppercase());
-            let previous = cached.get(&dto.title_id);
             Some(Title {
                 id: dto.title_id,
                 name,
@@ -808,7 +767,7 @@ fn catalog_titles(
                 genres: product.map(|product| product.categories.clone()).unwrap_or_default(),
                 is_free,
                 owned: dto.has_entitlement,
-                claimed: previous.is_some_and(|title| title.claimed),
+                claimed: dto.has_entitlement,
             })
         })
         .collect();
@@ -1154,7 +1113,7 @@ mod tests {
             ..Default::default()
         }];
 
-        let resolved = catalog_titles(titles, products, &HashSet::new(), &HashSet::new(), &HashMap::new());
+        let resolved = catalog_titles(titles, products, &HashSet::new(), &HashSet::new());
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, "title-123");
         assert_eq!(resolved[0].name, "Sample Racing Game");
@@ -1170,7 +1129,7 @@ mod tests {
             ..Default::default()
         }];
 
-        let resolved = catalog_titles(titles, Vec::new(), &HashSet::new(), &HashSet::new(), &HashMap::new());
+        let resolved = catalog_titles(titles, Vec::new(), &HashSet::new(), &HashSet::new());
         assert_eq!(resolved[0].name, "Xbox game");
     }
 
@@ -1237,7 +1196,6 @@ mod tests {
             products,
             &HashSet::new(),
             &HashSet::from(["FREE".to_owned()]),
-            &HashMap::new(),
         );
         assert_eq!(
             listed.iter().map(|title| title.id.as_str()).collect::<Vec<_>>(),
@@ -1255,22 +1213,23 @@ mod tests {
     }
 
     #[test]
-    fn cached_claim_status_survives_catalog_refresh() {
-        let cached = HashMap::from([("cloud-id".to_owned(), Title {
-            id: "cloud-id".into(),
-            name: "Free Game".into(),
-            product_id: "FREE".into(),
-            cover_url: None,
-            genres: vec![],
-            is_free: true,
-            owned: false,
-            claimed: true,
-        })]);
+    fn unverified_cached_claim_is_cleared_when_loading_session() {
+        let cached = serde_json::json!({
+            "id": "cloud-id",
+            "owned": false,
+            "claimed": true
+        });
+        assert!(!Title::from_json(&cached).unwrap().claimed);
+    }
+
+    #[test]
+    fn server_entitlement_confirms_a_claim() {
         let listed = catalog_titles(
             vec![XCloudTitleDTO {
                 title_id: "cloud-id".into(),
                 product_id: "FREE".into(),
                 name: "Free Game".into(),
+                has_entitlement: true,
                 ..Default::default()
             }],
             vec![CatalogProduct {
@@ -1281,7 +1240,6 @@ mod tests {
             }],
             &HashSet::new(),
             &HashSet::from(["FREE".to_owned()]),
-            &cached,
         );
         assert!(listed[0].claimed);
     }
