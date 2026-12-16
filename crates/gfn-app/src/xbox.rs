@@ -955,7 +955,7 @@ fn start_video(
     #[cfg(all(target_os = "linux", target_arch = "arm"))]
     {
         let (sender, rx) = bounded(3);
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let app_id = app_id.to_owned();
         let updates = updates.clone();
         let ndl_audio = Arc::clone(ndl_audio);
