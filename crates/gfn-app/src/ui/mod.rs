@@ -105,8 +105,8 @@ enum Action {
     ToggleStats,
     OpenKeyboard,
     EndSession,
-    XboxShowStore,
-    XboxClaim,
+    XboxRefresh,
+    XboxTry,
     XboxExit,
     Takeover(Takeover),
     Bluetooth(Command),
@@ -119,13 +119,20 @@ struct Menu {
     message: String,
     items: Vec<(String, Action)>,
     focus: usize,
+    qr: Option<(u32, Vec<u8>)>,
+    texture: Option<Texture>,
     /// What Back does.
     back: Action,
 }
 
 impl Menu {
     fn new(title: impl Into<String>, message: impl Into<String>, items: Vec<(String, Action)>, back: Action) -> Self {
-        Self { title: title.into(), message: message.into(), items, focus: 0, back }
+        Self { title: title.into(), message: message.into(), items, focus: 0, qr: None, texture: None, back }
+    }
+
+    fn with_qr(mut self, url: &str) -> Self {
+        self.qr = crate::qr::pixels(url);
+        self
     }
 }
 
@@ -498,16 +505,20 @@ impl App {
                     if title.is_free && !title.owned && !title.claimed {
                         self.pending_xbox_title = Some(title.clone());
                         self.menu = Some(Menu::new(
-                            "Free-to-Play Game",
-                            format!("{} can be claimed from the Xbox Store.", title.name),
+                            "Claim this game",
+                            format!(
+                                "Scan the code with your phone to claim {} from the Microsoft Store. This app can't complete Store claims directly. After claiming, refresh the library here.",
+                                title.name,
+                            ),
                             vec![
-                                ("Show in Store".into(), Action::XboxShowStore),
-                                ("Claim & Play".into(), Action::XboxClaim),
+                                ("Refresh library".into(), Action::XboxRefresh),
+                                ("Try game now".into(), Action::XboxTry),
+                                ("Cancel".into(), Action::CloseMenu),
                             ],
                             Action::CloseMenu,
-                        ));
+                        ).with_qr(&title.store_url()));
                     } else {
-                        self.start_xbox_title(title, false);
+                        self.start_xbox_title(title);
                     }
                 }
                 self.dirty = true;
@@ -524,17 +535,13 @@ impl App {
         self.dirty = true;
     }
 
-    fn start_xbox_title(&mut self, title: Title, claim: bool) {
+    fn start_xbox_title(&mut self, title: Title) {
         self.pending_xbox_title = None;
         self.xbox_ui.preparing_title = title.name.clone();
         self.xbox_ui.status = format!("Preparing {}", title.name);
         self.xbox_ui.first_frame = false;
         self.xbox_ui.launching = true;
-        if claim {
-            self.xbox.claim_and_launch(title);
-        } else {
-            self.xbox.launch(title);
-        }
+        self.xbox.launch(title);
     }
 
     fn draw_xbox(&mut self, window: &mut Window) {
@@ -995,14 +1002,13 @@ impl App {
                     let _ = reply.send(Takeover::Cancel);
                 }
             }
-            Action::XboxShowStore => {
-                if let Some(title) = self.pending_xbox_title.take() {
-                    self.xbox.show_store(title);
-                }
+            Action::XboxRefresh => {
+                self.pending_xbox_title = None;
+                self.xbox.refresh();
             }
-            Action::XboxClaim => {
+            Action::XboxTry => {
                 if let Some(title) = self.pending_xbox_title.take() {
-                    self.start_xbox_title(title, true);
+                    self.start_xbox_title(title);
                 }
             }
             Action::XboxExit => {
@@ -1316,21 +1322,30 @@ impl App {
     }
 
     fn menu_layout(&self, menu: &Menu) -> MenuLayout {
-        let w = 820.0;
+        let w = if menu.qr.is_some() { 1160.0 } else { 820.0 };
         let mut h = 48.0;
         if !menu.title.is_empty() {
             h += 70.0;
         }
         if !menu.message.is_empty() {
-            h += self.painter.paragraph_height(&menu.message, 30.0, w - 96.0) + 24.0;
+            let message_w = if menu.qr.is_some() { w - 96.0 - 340.0 } else { w - 96.0 };
+            let message_h = self.painter.paragraph_height(&menu.message, 30.0, message_w);
+            h += if menu.qr.is_some() { message_h.max(340.0) + 24.0 } else { message_h + 24.0 };
         }
         let buttons_rel = h;
         h += menu.items.len() as f32 * 84.0 + 32.0;
         let (x, y) = ((CANVAS_W - w) / 2.0, (CANVAS_H - h) / 2.0);
-        MenuLayout { x, y, w, h, buttons_y: y + buttons_rel }
+        let qr = menu.qr.as_ref().map(|_| Rect::new(x + w - 48.0 - 300.0, y + 118.0, 300.0, 300.0));
+        MenuLayout { x, y, w, h, buttons_y: y + buttons_rel, qr }
     }
 
     fn draw_menu(&mut self, window: &mut Window) {
+        if let Some(menu) = &mut self.menu
+            && menu.texture.is_none()
+            && let Some((side, pixels)) = &menu.qr
+        {
+            menu.texture = window.texture(*side, *side, pixels).ok();
+        }
         let Some(menu) = &self.menu else { return };
         let layout = self.menu_layout(menu);
         let buttons = self.menu_buttons();
@@ -1343,7 +1358,15 @@ impl App {
             y += 70.0;
         }
         if !menu.message.is_empty() {
-            p.paragraph(window, &menu.message, Rect::new(layout.x + 48.0, y, layout.w - 96.0, 400.0), 30.0, DIM, Align::Left);
+            let message_w = if layout.qr.is_some() { layout.w - 96.0 - 340.0 } else { layout.w - 96.0 };
+            p.paragraph(window, &menu.message, Rect::new(layout.x + 48.0, y, message_w, 400.0), 30.0, DIM, Align::Left);
+        }
+        if let Some(qr) = layout.qr {
+            p.round_rect(window, qr.inset(-12.0), 16.0, [255, 255, 255, 255]);
+            if let Some(texture) = menu.texture.as_ref() {
+                p.image(window, texture, qr, 255);
+            }
+            p.text(window, "Scan with your phone", qr.x + qr.w / 2.0, qr.y + qr.h + 24.0, 22.0, DIM, false, Align::Center);
         }
         for (i, ((label, _), rect)) in menu.items.iter().zip(buttons).enumerate() {
             let focused = i == menu.focus;
@@ -1803,6 +1826,7 @@ struct MenuLayout {
     w: f32,
     h: f32,
     buttons_y: f32,
+    qr: Option<Rect>,
 }
 
 fn conflict_menu(running: &str, wanted: &str) -> Menu {
