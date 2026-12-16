@@ -46,9 +46,11 @@ enum Tool {
     Search,
     Genre,
     Sort,
+    Free,
 }
 
 const TOOLS: [Tool; 3] = [Tool::Search, Tool::Genre, Tool::Sort];
+const XBOX_TOOLS: [Tool; 4] = [Tool::Search, Tool::Genre, Tool::Sort, Tool::Free];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -88,6 +90,8 @@ pub(super) struct Library {
     query: String,
     genre: Option<String>,
     sort: Sort,
+    free_only: bool,
+    xbox: bool,
     genre_names: HashMap<String, String>,
     focus: Focus,
     /// The selected tile, as a position in `view`.
@@ -117,6 +121,8 @@ impl Library {
             query: String::new(),
             genre: None,
             sort,
+            free_only: false,
+            xbox: false,
             genre_names: HashMap::new(),
             focus: Focus::Grid,
             selected: 0,
@@ -153,6 +159,14 @@ impl Library {
         self.refresh();
     }
 
+    pub(super) fn set_xbox(&mut self, xbox: bool) {
+        self.xbox = xbox;
+        if !xbox {
+            self.free_only = false;
+        }
+        self.refresh();
+    }
+
     /// Forgets the signed-out account's games and the search over them; artwork stays cached by
     /// URL.
     pub(super) fn clear(&mut self) {
@@ -180,7 +194,13 @@ impl Library {
     /// Rebuilds the view, keeping the selected game selected if it is still in it.
     fn refresh(&mut self) {
         let current = self.view.get(self.selected).copied();
-        self.view = view(&self.games, &self.query, self.genre.as_deref(), self.sort);
+        self.view = view(
+            &self.games,
+            &self.query,
+            self.genre.as_deref(),
+            self.sort,
+            self.xbox && self.free_only,
+        );
         self.selected = current.and_then(|game| self.view.iter().position(|&i| i == game)).unwrap_or(0);
         if self.view.is_empty() && self.focus == Focus::Grid {
             self.focus = Focus::Toolbar(0);
@@ -223,6 +243,19 @@ impl Library {
         }
     }
 
+    fn tools(&self) -> &'static [Tool] {
+        if self.xbox {
+            &XBOX_TOOLS
+        } else {
+            &TOOLS
+        }
+    }
+
+    fn toggle_free(&mut self) {
+        self.free_only = !self.free_only;
+        self.refresh();
+    }
+
     pub(super) fn nav(&mut self, nav: Nav) -> Outcome {
         if let Some(row) = self.genre_menu {
             let rows = self.genre_rows();
@@ -251,19 +284,20 @@ impl Library {
             },
             Focus::Toolbar(index) => match nav {
                 Nav::Left => self.focus = Focus::Toolbar(index.saturating_sub(1)),
-                Nav::Right => self.focus = Focus::Toolbar((index + 1).min(TOOLS.len() - 1)),
+                Nav::Right => self.focus = Focus::Toolbar((index + 1).min(self.tools().len() - 1)),
                 Nav::Up => self.focus = Focus::Header(0),
                 Nav::Down if count > 0 => self.focus = Focus::Grid,
                 Nav::Down => {}
-                Nav::Select => match TOOLS[index] {
+                Nav::Select => match self.tools()[index] {
                     Tool::Search => return Outcome::Type,
                     Tool::Genre => {
                         let current = self.genre_rows().iter().position(|(genre, _)| *genre == self.genre);
                         self.genre_menu = Some(current.unwrap_or(0));
                     }
                     Tool::Sort => self.toggle_sort(),
+                    Tool::Free => self.toggle_free(),
                 },
-                Nav::Back if TOOLS[index] == Tool::Search && !self.query.is_empty() => {
+                Nav::Back if self.tools()[index] == Tool::Search && !self.query.is_empty() => {
                     self.query.clear();
                     self.refresh();
                 }
@@ -298,17 +332,18 @@ impl Library {
         match self.focus {
             Focus::Grid => "OK  Details     Green  Play     Back  Exit",
             Focus::Header(_) => "OK  Open     Back  Exit",
-            Focus::Toolbar(index) => match TOOLS[index] {
+            Focus::Toolbar(index) => match self.tools()[index] {
                 Tool::Search if self.query.is_empty() => "OK  Search     Back  Exit",
                 Tool::Search => "OK  Edit the search     Back  Clear it",
                 Tool::Genre => "OK  Choose a genre     Back  Exit",
                 Tool::Sort => "OK  Change the order     Back  Exit",
+                Tool::Free => "OK  Toggle free games     Back  Exit",
             },
         }
     }
 
     /// Scrolls towards the selected row; true while still moving.
-    fn follow_selection(&mut self) -> bool {
+    pub(super) fn follow_selection(&mut self) -> bool {
         if self.view.is_empty() {
             self.scroll = 0.0;
             return false;
@@ -338,11 +373,12 @@ fn matches(search_text: &str, query: &str) -> bool {
     query.split_whitespace().all(|word| search_text.contains(&word.to_lowercase()))
 }
 
-fn view(games: &[Game], query: &str, genre: Option<&str>, sort: Sort) -> Vec<usize> {
+fn view(games: &[Game], query: &str, genre: Option<&str>, sort: Sort, free_only: bool) -> Vec<usize> {
     let mut view: Vec<usize> = games
         .iter()
         .enumerate()
         .filter(|(_, game)| genre.is_none_or(|genre| game.genres.iter().any(|g| g == genre)))
+        .filter(|(_, game)| !free_only || game.is_free)
         .filter(|(_, game)| matches(&game.search_text, query))
         .map(|(index, _)| index)
         .collect();
@@ -489,7 +525,14 @@ impl App {
         };
         let mut buttons = vec![(Rect::new(MARGIN, TOOLBAR_Y, SEARCH_W, TOOLBAR_H), search)];
         let mut x = MARGIN + SEARCH_W + 20.0;
-        for label in [format!("Genre: {genre}  ⌄"), format!("Sort: {sort}")] {
+        let mut labels = vec![
+            format!("Genre: {genre}  ⌄"),
+            format!("Sort: {sort}"),
+        ];
+        if library.xbox {
+            labels.push(format!("Free: {}", if library.free_only { "Only" } else { "All" }));
+        }
+        for label in labels {
             let w = self.painter.text_width(&label, TOOL_SIZE, true) + 48.0;
             buttons.push((Rect::new(x, TOOLBAR_Y, w, TOOLBAR_H), label));
             x += w + 20.0;
@@ -660,7 +703,7 @@ impl App {
         }
         for (index, (rect, label)) in tools.into_iter().enumerate() {
             let focused = self.library.focus == Focus::Toolbar(index) && !menu_open;
-            if TOOLS[index] != Tool::Search {
+            if self.library.tools()[index] != Tool::Search {
                 pill(p, window, rect, &label, focused, TOOL_SIZE);
                 continue;
             }
@@ -891,17 +934,43 @@ mod tests {
     #[test]
     fn search_needs_every_word_and_combines_with_the_genre() {
         let games = vec![game("Portal 2", &["PUZZLE"]), game("Half-Life 2", &["SHOOTER"]), game("Portal", &["PUZZLE", "SHOOTER"])];
-        assert_eq!(view(&games, "portal", None, Sort::Recent), [0, 2]);
-        assert_eq!(view(&games, "  PORTAL valve ", None, Sort::Recent), [0, 2]);
-        assert_eq!(view(&games, "portal epic", None, Sort::Recent), Vec::<usize>::new());
-        assert_eq!(view(&games, "", Some("SHOOTER"), Sort::Recent), [1, 2]);
-        assert_eq!(view(&games, "portal", Some("SHOOTER"), Sort::Recent), [2]);
+        assert_eq!(view(&games, "portal", None, Sort::Recent, false), [0, 2]);
+        assert_eq!(view(&games, "  PORTAL valve ", None, Sort::Recent, false), [0, 2]);
+        assert_eq!(view(&games, "portal epic", None, Sort::Recent, false), Vec::<usize>::new());
+        assert_eq!(view(&games, "", Some("SHOOTER"), Sort::Recent, false), [1, 2]);
+        assert_eq!(view(&games, "portal", Some("SHOOTER"), Sort::Recent, false), [2]);
     }
 
     #[test]
     fn title_order_ignores_case_and_keeps_equal_titles_in_played_order() {
         let games = vec![game("b", &[]), game("A", &[]), game("a", &[]), game("C", &[])];
-        assert_eq!(view(&games, "", None, Sort::Title), [1, 2, 0, 3]);
+        assert_eq!(view(&games, "", None, Sort::Title, false), [1, 2, 0, 3]);
+    }
+
+    #[test]
+    fn xbox_free_filter_shows_only_free_titles_and_is_not_available_in_gfn() {
+        let mut free = game("Free", &[]);
+        free.is_free = true;
+        let games = vec![game("Paid", &[]), free];
+        assert_eq!(view(&games, "", None, Sort::Recent, true), [1]);
+
+        let mut library = library(games);
+        library.set_xbox(true);
+        library.focus = Focus::Toolbar(3);
+        library.nav(Nav::Select);
+        assert_eq!(library.view, [1]);
+
+        library.set_xbox(false);
+        assert_eq!(library.view, [0, 1]);
+    }
+
+    #[test]
+    fn following_selection_scrolls_the_xbox_grid_to_lower_rows() {
+        let mut library = library((0..30).map(|i| game(&i.to_string(), &[])).collect());
+        library.set_xbox(true);
+        library.selected = 24;
+        while library.follow_selection() {}
+        assert!(library.scroll > 0.0);
     }
 
     #[test]

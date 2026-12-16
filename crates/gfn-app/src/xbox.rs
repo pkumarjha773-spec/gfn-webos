@@ -16,7 +16,7 @@ use xcloud_api::token_store::TokenStore;
 use xcloud_api::transport::{HttpTransport, ReqwestTransport};
 use xcloud_proto::input::gamepad::{GamepadHandler, RawGamepadState};
 use xcloud_proto::input::models::{ControllerSettings, GamepadButtons};
-use xcloud_proto::models::{CatalogProduct, XCloudTitleDTO};
+use xcloud_proto::models::{CatalogProduct, XCloudTitleDTO, normalize_art_url};
 use xcloud_stream::decode_thread::SubmitOutcome;
 use xcloud_stream::orchestrator::{StreamController, StreamSettings};
 use xcloud_stream::pipeline::{AuSink, NativeMediaPipeline};
@@ -212,6 +212,7 @@ fn run(rx: Receiver<Command>, updates: Updates, app_id: String, data_dir: PathBu
     let mut gamepad_handler = GamepadHandler::new(0);
     let mut last_input = Instant::now();
     let mut last_lifecycle = String::new();
+    let mut stop_requested = false;
     let (events_tx, events_rx) = unbounded();
 
     if has_session {
@@ -248,6 +249,7 @@ fn run(rx: Receiver<Command>, updates: Updates, app_id: String, data_dir: PathBu
             &mut cached_titles,
             &mut login_task,
             &mut video,
+            &mut stop_requested,
             &app_id,
         );
     }
@@ -264,6 +266,7 @@ fn run(rx: Receiver<Command>, updates: Updates, app_id: String, data_dir: PathBu
                 &mut cached_titles,
                 &mut login_task,
                 &mut video,
+                &mut stop_requested,
                 &app_id,
             ),
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
@@ -300,13 +303,20 @@ fn run(rx: Receiver<Command>, updates: Updates, app_id: String, data_dir: PathBu
                 } else if lifecycle == "failed" {
                     let error = controller.error();
                     controller.stop_streaming();
+                    stop_requested = true;
                     stop_video(&mut video, &services.video_tx, &services.ndl_audio);
                     reset_input(&services.input_state);
                     publish(&updates, Progress::Failed(error));
                 } else if lifecycle == "disconnected" && controller.take_stream_ended() {
                     stop_video(&mut video, &services.video_tx, &services.ndl_audio);
                     reset_input(&services.input_state);
-                    publish(&updates, Progress::Stopped);
+                    if std::mem::take(&mut stop_requested) {
+                        // The user requested the exit, or a failure was already reported.
+                    } else {
+                        publish(&updates, Progress::Failed(
+                            "Xbox Cloud Gaming disconnected unexpectedly. Return to the game list and try again.".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -426,6 +436,7 @@ fn process_command(
     cached_titles: &mut Vec<Title>,
     login_task: &mut Option<tokio::task::JoinHandle<()>>,
     video: &mut Option<VideoThread>,
+    stop_requested: &mut bool,
     app_id: &str,
 ) {
     match command {
@@ -521,6 +532,7 @@ fn process_command(
             launch_title(title, runtime, services, updates, signed_in, video, app_id);
         }
         Command::Stop => {
+            *stop_requested |= services.controller.as_ref().is_some_and(|controller| controller.active());
             if let Some(controller) = &services.controller {
                 controller.stop_streaming();
             }
@@ -703,6 +715,12 @@ async fn load_titles(
     let cached_titles = cached.as_array().into_iter().flatten().filter_map(Title::from_json)
         .map(|title| (title.id.clone(), title)).collect::<HashMap<_, _>>();
     let mut listed = catalog_titles(dtos, products, &game_pass_ids, &free_to_play_ids, &cached_titles);
+    let mut listed_ids = listed.iter().map(|title| title.id.clone()).collect::<HashSet<_>>();
+    for title in cached_titles.values() {
+        if listed_ids.insert(title.id.clone()) {
+            listed.push(title.clone());
+        }
+    }
     listed.sort_by_key(|title| !recent_ids.contains(&title.id));
     save_titles(store, listed.clone())?;
     Ok(listed)
@@ -779,7 +797,7 @@ fn catalog_titles(
                 if !product.image_poster.url.is_empty() { product.image_poster.url.clone() }
                 else if !product.image_tile.url.is_empty() { product.image_tile.url.clone() }
                 else { product.image_titled_hero.url.clone() }
-            }).filter(|url| !url.is_empty());
+            }).filter(|url| !url.is_empty()).map(|url| normalize_art_url(&url));
             let is_free = is_free || free_to_play_ids.contains(&product_id.to_ascii_uppercase());
             let previous = cached.get(&dto.title_id);
             Some(Title {
