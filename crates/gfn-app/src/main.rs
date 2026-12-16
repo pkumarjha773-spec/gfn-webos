@@ -53,6 +53,9 @@ pub enum Update {
     Account(account::Progress),
     Art { url: String, pixels: Option<art::Pixels> },
     Bluetooth(bluetooth::Snapshot),
+    CurrentRegion(Result<String, String>),
+    Regions(Result<(Vec<(String, String)>, String), String>),
+    RegionSaved(Result<String, String>),
     Xbox(xbox::Progress),
     /// Published releases newer than this build, newest first.
     Releases(Vec<release::Release>),
