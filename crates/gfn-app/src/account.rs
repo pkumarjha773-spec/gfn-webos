@@ -17,6 +17,7 @@ pub struct Game {
     pub app_id: Value,
     pub title: String,
     pub art: Option<String>,
+    pub is_free: bool,
     /// NVIDIA's genre codes; [`Progress::Genres`] names them.
     pub genres: Vec<String>,
     /// Lower-case title, publisher, developer, stores and genres, for search.
@@ -277,6 +278,7 @@ fn game(value: &Value) -> Game {
     Game {
         app_id: value["id"].clone(),
         art: text(&value["imageUrl"]).or_else(|| text(&value["keyArtUrl"])).or_else(|| text(&value["heroImageUrl"])),
+        is_free: false,
         genres: value["genres"].as_array().into_iter().flatten().filter_map(text).collect(),
         search_text: text(&value["searchText"]).unwrap_or_else(|| title.to_lowercase()),
         title,

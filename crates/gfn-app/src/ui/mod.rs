@@ -425,6 +425,7 @@ impl App {
                         app_id: Value::String(title.id.clone()),
                         title: title.name.clone(),
                         art: title.cover_url.clone(),
+                        is_free: title.is_free,
                         genres: title.genres.clone(),
                         search_text: format!("{} {}", title.name, title.genres.join(" ")).to_lowercase(),
                         variants: vec![account::Variant {
@@ -437,6 +438,7 @@ impl App {
                         ..Default::default()
                     }
                 }).collect();
+                self.xbox_library.set_xbox(true);
                 self.xbox_library.set_games(games);
                 self.xbox_ui.status = if self.xbox_ui.titles.is_empty() {
                     "No Xbox Cloud Gaming titles are available for this account.".into()
@@ -452,7 +454,8 @@ impl App {
                 self.xbox_ui.launching = false;
                 self.xbox_ui.streaming = true;
                 self.xbox_ui.first_frame = false;
-                self.xbox_ui.status = format!("Starting {title}");
+                self.xbox_ui.preparing_title = title;
+                self.xbox_ui.status = "Preparing your game".into();
             }
             xbox::Progress::FirstFrame => {
                 self.xbox_ui.first_frame = true;
@@ -475,6 +478,7 @@ impl App {
 
     pub(super) fn open_xbox(&mut self) {
         self.screen = Screen::Xbox;
+        self.xbox_ui.intro_until = Some(Instant::now() + Duration::from_millis(1800));
         if self.xbox_ui.signed_in {
             self.xbox.sign_in();
         } else {
@@ -522,7 +526,9 @@ impl App {
 
     fn start_xbox_title(&mut self, title: Title, claim: bool) {
         self.pending_xbox_title = None;
-        self.xbox_ui.status = format!("Starting {}", title.name);
+        self.xbox_ui.preparing_title = title.name.clone();
+        self.xbox_ui.status = format!("Preparing {}", title.name);
+        self.xbox_ui.first_frame = false;
         self.xbox_ui.launching = true;
         if claim {
             self.xbox.claim_and_launch(title);
@@ -532,23 +538,29 @@ impl App {
     }
 
     fn draw_xbox(&mut self, window: &mut Window) {
+        let now = Instant::now();
+        if self.xbox_ui.intro_until.is_some_and(|until| now < until) {
+            let t = self.clock.elapsed().as_secs_f32();
+            let pulse = 0.72 + (t * 3.2).sin().abs() * 0.28;
+            let panel = Rect::new(CANVAS_W / 2.0 - 390.0, 360.0, 780.0, 320.0);
+            self.painter.halo(window, panel, 32.0, 5.0, [ACCENT[0], ACCENT[1], ACCENT[2], (255.0 * pulse) as u8]);
+            self.painter.round_rect(window, panel, 32.0, PANEL);
+            self.painter.text(window, "XBOX", CANVAS_W / 2.0, 412.0, 68.0, ACCENT, true, Align::Center);
+            self.painter.text(window, "CLOUD GAMING", CANVAS_W / 2.0, 500.0, 36.0, TEXT, true, Align::Center);
+            spinner(&mut self.painter, window, CANVAS_W / 2.0, 600.0, t);
+            return;
+        }
         if self.xbox_ui.streaming {
-            let p = &mut self.painter;
             if !self.xbox_ui.first_frame {
-                p.text(
-                    window,
-                    "Connecting to Xbox Cloud Gaming",
-                    CANVAS_W / 2.0,
-                    560.0,
-                    36.0,
-                    TEXT,
-                    true,
-                    Align::Center,
-                );
+                self.draw_preparing_xbox(window);
+                return;
             }
-            let hint = "Escape + Backspace  Exit Game?";
-            p.round_rect(window, Rect::new(40.0, 40.0, 310.0, 62.0), 16.0, [20, 22, 26, 210]);
-            p.text(window, hint, 60.0, 55.0, 26.0, TEXT, false, Align::Left);
+            self.painter.round_rect(window, Rect::new(40.0, 40.0, 420.0, 62.0), 16.0, [20, 22, 26, 210]);
+            self.painter.text(window, "Escape + Backspace  Exit Game?", 60.0, 55.0, 26.0, TEXT, false, Align::Left);
+            return;
+        }
+        if self.xbox_ui.launching {
+            self.draw_preparing_xbox(window);
             return;
         }
         if !self.xbox_ui.signed_in {
@@ -575,6 +587,18 @@ impl App {
             self.painter.text(window, &status, CANVAS_W - MARGIN, 190.0, 20.0, DIM, false, Align::Right);
         }
         std::mem::swap(&mut self.library, &mut self.xbox_library);
+    }
+
+    fn draw_preparing_xbox(&mut self, window: &mut Window) {
+        let t = self.clock.elapsed().as_secs_f32();
+        let panel = Rect::new(CANVAS_W / 2.0 - 470.0, 340.0, 940.0, 380.0);
+        self.painter.round_rect(window, panel, 28.0, [14, 15, 18, 220]);
+        self.painter.halo(window, panel, 28.0, 3.0, ACCENT);
+        self.painter.text(window, "Preparing your game", CANVAS_W / 2.0, 402.0, 48.0, TEXT, true, Align::Center);
+        let title = self.painter.fit(&self.xbox_ui.preparing_title, 30.0, false, 800.0);
+        self.painter.text(window, &title, CANVAS_W / 2.0, 480.0, 30.0, DIM, false, Align::Center);
+        spinner(&mut self.painter, window, CANVAS_W / 2.0, 590.0, t);
+        self.painter.text(window, "Connecting to Xbox Cloud Gaming", CANVAS_W / 2.0, 650.0, 24.0, DIM, false, Align::Center);
     }
 
     fn account(&mut self, progress: account::Progress) {
@@ -1118,6 +1142,20 @@ impl App {
     fn animate(&mut self) -> bool {
         let mut moving = matches!(self.screen, Screen::Starting(_) | Screen::Launching { .. } | Screen::Ending(_));
         moving |= matches!(self.screen, Screen::Controllers) && self.controllers_busy();
+        if matches!(self.screen, Screen::Xbox) {
+            if let Some(until) = self.xbox_ui.intro_until {
+                if Instant::now() < until {
+                    moving = true;
+                } else {
+                    self.xbox_ui.intro_until = None;
+                    self.dirty = true;
+                }
+            }
+            moving |= self.xbox_ui.launching || self.xbox_ui.streaming && !self.xbox_ui.first_frame;
+            if !self.xbox_ui.streaming && !self.xbox_ui.launching {
+                moving |= self.xbox_library.follow_selection();
+            }
+        }
         if let Screen::Streaming { hint_until, .. } = self.screen {
             // The hint and notice are static: one repaint to show them (via dirty) and one when
             // they expire, rather than recompositing the plane over the video every frame.
@@ -1329,6 +1367,8 @@ struct XboxUi {
     uri: String,
     status: String,
     titles: Vec<Title>,
+    preparing_title: String,
+    intro_until: Option<Instant>,
     signed_in: bool,
     launching: bool,
     streaming: bool,
