@@ -56,6 +56,9 @@ This repository adds the TV side:
 ## Features
 
 **Account**
+- A local password screen on every app launch. The initial password is `1234`; change it from
+  the password screen after entering the current password. This local screen does not encrypt
+  account tokens stored by the app.
 - Sign-in with a code or QR code on your phone (device sign-in); the session is kept between runs.
 - Sign-out, from the user's name in the library header.
 
@@ -83,6 +86,7 @@ This repository adds the TV side:
   They are applied when the next game starts.
 - A GeForce NOW server-region selector in the library header. Region changes are saved in the core
   and apply to the next game.
+- Artwork cache is capped at 128 MiB; excess cached images are evicted automatically.
 - A stats overlay: profile, server, fps, bitrate, ping, jitter, packet loss, decode time and
   display lag.
 - The stream menu: stats, the keyboard, and ending the session.

@@ -30,6 +30,11 @@ if ! git -C "$openxcloud" apply --reverse --check "$root/patches/openxcloud-webo
 fi
 
 cd "$root"
+opennow="$root/vendor/OpenNOW"
+if ! git -C "$opennow" apply --reverse --check "$root/patches/opennow-artwork-cache-limit.patch" >/dev/null 2>&1; then
+    git -C "$opennow" apply --check "$root/patches/opennow-artwork-cache-limit.patch"
+    git -C "$opennow" apply "$root/patches/opennow-artwork-cache-limit.patch"
+fi
 mkdir -p "$root/vendor"
 if [[ -e "$root/vendor/openxcloud" && ! -L "$root/vendor/openxcloud" ]]; then
     echo "$root/vendor/openxcloud must not be a real directory" >&2

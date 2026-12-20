@@ -1474,6 +1474,7 @@ dependencies = [
  "opennow-streamer-protocol",
  "qrcodegen",
  "resvg",
+ "ring",
  "serde_json",
  "tokio",
  "ureq",

@@ -1,0 +1,10 @@
+diff --git a/native/opennow-core/src/artwork_cache.rs b/native/opennow-core/src/artwork_cache.rs
+--- a/native/opennow-core/src/artwork_cache.rs
++++ b/native/opennow-core/src/artwork_cache.rs
+@@ -16,3 +16,3 @@
+ const CACHE_VERSION: u32 = 1;
+-const DEFAULT_MAX_BYTES: u64 = 512 * 1024 * 1024;
++const DEFAULT_MAX_BYTES: u64 = 128 * 1024 * 1024;
+ const DEFAULT_MAX_ENTRIES: usize = 4096;
+ const DEFAULT_MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024;
+ const DEFAULT_WORKERS: usize = 3;

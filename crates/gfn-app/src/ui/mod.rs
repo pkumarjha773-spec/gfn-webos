@@ -166,6 +166,7 @@ pub struct App {
     controllers_focus: usize,
     stream_settings: StreamSettings,
     xbox_stream_settings: settings::XboxStreamSettings,
+    passcode_gate: Option<PasscodeGate>,
     settings_path: PathBuf,
     xbox_settings_path: PathBuf,
     settings_focus: usize,
@@ -208,6 +209,7 @@ impl App {
         bluetooth: bluetooth::Handle,
         xbox: xbox::Handle,
         (stream_settings, settings_path): (StreamSettings, PathBuf),
+        passcode: crate::passcode::Store,
     ) -> Self {
         let library = Library::new(settings_path.with_file_name("library-view.json"));
         let xbox_library = Library::new(settings_path.with_file_name("xbox-library-view.json"));
@@ -236,6 +238,7 @@ impl App {
             controllers_focus: 0,
             stream_settings,
             xbox_stream_settings,
+            passcode_gate: Some(PasscodeGate::new(passcode)),
             settings_path,
             xbox_settings_path,
             settings_focus: 0,
@@ -266,6 +269,7 @@ impl App {
 
     /// Developer aid: shows one screen with sample data, without the core.
     pub fn preview(&mut self, name: &str) -> Result<(), String> {
+        self.passcode_gate = None;
         match name {
             "signin" => self.account(account::Progress::SignIn {
                 code: "KX7P-Q2MD".into(),
@@ -929,6 +933,10 @@ impl App {
 
     /// Everything but controller hot-plug and quit, which the main loop owns.
     pub fn event(&mut self, event: InputEvent, input: &mut InputCapture, window: &Window) {
+        if self.passcode_gate.is_some() {
+            self.passcode_event(event, window);
+            return;
+        }
         if matches!(self.screen, Screen::Xbox) && self.xbox_ui.streaming {
             if self.menu.is_some() {
                 match event {
@@ -1142,6 +1150,10 @@ impl App {
 
     fn nav(&mut self, nav: Nav) {
         self.dirty = true;
+        if self.passcode_gate.is_some() {
+            self.passcode_nav(nav);
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             match nav {
                 Nav::Up => menu.focus = menu.focus.saturating_sub(1),
@@ -1406,6 +1418,10 @@ impl App {
     }
 
     fn draw_screen(&mut self, window: &mut Window, captured: bool) {
+        if self.passcode_gate.is_some() {
+            self.draw_passcode(window);
+            return;
+        }
         let p = &mut self.painter;
         let t = self.clock.elapsed().as_secs_f32();
         match &mut self.screen {
@@ -1415,6 +1431,7 @@ impl App {
                 spinner(p, window, CANVAS_W / 2.0, 500.0, t);
                 p.text(window, &status, CANVAS_W / 2.0, 580.0, 34.0, DIM, false, Align::Center);
             }
+
             Screen::Fatal => brand(p, window),
             Screen::SignIn { code, uri, qr, texture } => {
                 if texture.is_none() {
@@ -1489,6 +1506,274 @@ impl App {
                 }
             }
         }
+    }
+
+    fn passcode_event(&mut self, event: InputEvent, window: &Window) {
+        match event {
+            InputEvent::Text(text) => {
+                if let Some(gate) = &mut self.passcode_gate
+                    && gate.keyboard_open
+                {
+                    for character in text.as_str().chars().filter(char::is_ascii_digit) {
+                        if gate.input.len() < 12 {
+                            gate.input.push(character);
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            InputEvent::Key { scancode, keycode, pressed: true, repeat, .. } if !repeat => {
+                if is_remote_back(scancode, keycode) || scancode == SCANCODE_ESCAPE {
+                    if self.passcode_gate.as_ref().is_some_and(|gate| gate.keyboard_open) {
+                        self.close_passcode_keyboard();
+                    } else {
+                        self.cancel_passcode_change();
+                    }
+                } else if scancode == SCANCODE_BACKSPACE {
+                    if let Some(gate) = &mut self.passcode_gate {
+                        gate.input.pop();
+                    }
+                } else if matches!(scancode, SCANCODE_RETURN | SCANCODE_KP_ENTER) {
+                    if self.passcode_gate.as_ref().is_some_and(|gate| gate.keyboard_open) {
+                        self.close_passcode_keyboard();
+                    } else {
+                        self.submit_passcode();
+                    }
+                } else if (b'0' as i32..=b'9' as i32).contains(&keycode) {
+                    if let Some(gate) = &mut self.passcode_gate
+                        && !gate.keyboard_open
+                        && gate.input.len() < 12
+                    {
+                        gate.input.push(char::from(keycode as u8));
+                    }
+                } else {
+                    let nav = match scancode {
+                        SCANCODE_UP => Some(Nav::Up),
+                        SCANCODE_DOWN => Some(Nav::Down),
+                        SCANCODE_LEFT => Some(Nav::Left),
+                        SCANCODE_RIGHT => Some(Nav::Right),
+                        _ => None,
+                    };
+                    if let Some(nav) = nav {
+                        self.passcode_nav(nav);
+                    }
+                }
+                self.dirty = true;
+            }
+            InputEvent::Key { scancode: SCANCODE_UP, pressed: true, repeat: false, .. }
+            | InputEvent::ControllerButton { button: 11, pressed: true, .. } => self.passcode_nav(Nav::Up),
+            InputEvent::Key { scancode: SCANCODE_DOWN, pressed: true, repeat: false, .. }
+            | InputEvent::ControllerButton { button: 12, pressed: true, .. } => self.passcode_nav(Nav::Down),
+            InputEvent::Key { scancode: SCANCODE_LEFT, pressed: true, repeat: false, .. }
+            | InputEvent::ControllerButton { button: 13, pressed: true, .. } => self.passcode_nav(Nav::Left),
+            InputEvent::Key { scancode: SCANCODE_RIGHT, pressed: true, repeat: false, .. }
+            | InputEvent::ControllerButton { button: 14, pressed: true, .. } => self.passcode_nav(Nav::Right),
+            InputEvent::Key { scancode: SCANCODE_RETURN | SCANCODE_KP_ENTER, pressed: true, repeat: false, .. }
+            | InputEvent::ControllerButton { button: 0, pressed: true, .. } => self.passcode_nav(Nav::Select),
+            InputEvent::MouseMotion { x, y, .. } => {
+                self.mouse = self.painter.to_canvas(window, x, y);
+                self.dirty = true;
+            }
+            InputEvent::MouseButton { button: 1, pressed: true } => {
+                let (x, y) = self.mouse;
+                if passcode_entry_rect().contains(x, y) {
+                    self.passcode_focus(0);
+                    self.open_passcode_keyboard();
+                } else if passcode_primary_rect().contains(x, y) {
+                    self.passcode_focus(1);
+                    self.submit_passcode();
+                } else if passcode_secondary_rect().contains(x, y) {
+                    self.passcode_focus(2);
+                    self.secondary_passcode_action();
+                }
+                self.dirty = true;
+            }
+            InputEvent::ControllerAxis { .. } => {
+                if let Some(nav) = self.nav_of(event) {
+                    self.passcode_nav(nav);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn passcode_nav(&mut self, nav: Nav) {
+        match nav {
+            Nav::Left | Nav::Up => {
+                let focus = self.passcode_gate.as_ref().map_or(0, |gate| (gate.focus + 2) % 3);
+                self.passcode_focus(focus);
+            }
+            Nav::Right | Nav::Down => {
+                let focus = self.passcode_gate.as_ref().map_or(0, |gate| (gate.focus + 1) % 3);
+                self.passcode_focus(focus);
+            }
+            Nav::Select => match self.passcode_gate.as_ref().map(|gate| gate.focus) {
+                Some(0) => self.open_passcode_keyboard(),
+                Some(1) => self.submit_passcode(),
+                Some(2) => self.secondary_passcode_action(),
+                _ => {}
+            },
+            Nav::Back => {
+                if self.passcode_gate.as_ref().is_some_and(|gate| gate.keyboard_open) {
+                    self.close_passcode_keyboard();
+                } else {
+                    self.cancel_passcode_change();
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn passcode_focus(&mut self, focus: usize) {
+        if let Some(gate) = &mut self.passcode_gate {
+            gate.focus = focus.min(2);
+        }
+    }
+
+    fn open_passcode_keyboard(&mut self) {
+        let Some(gate) = &mut self.passcode_gate else { return };
+        if !gate.keyboard_open {
+            gfn_sdl::start_text_input();
+            gate.keyboard_open = true;
+        }
+    }
+
+    fn close_passcode_keyboard(&mut self) {
+        if let Some(gate) = &mut self.passcode_gate
+            && gate.keyboard_open
+        {
+            gate.keyboard_open = false;
+            gfn_sdl::stop_text_input();
+        }
+    }
+
+    fn cancel_passcode_change(&mut self) {
+        let Some(gate) = &mut self.passcode_gate else { return };
+        if gate.stage != PasscodeStage::Unlock {
+            if gate.keyboard_open {
+                gfn_sdl::stop_text_input();
+            }
+            gate.stage = PasscodeStage::Unlock;
+            gate.input.clear();
+            gate.new_passcode.clear();
+            gate.focus = 0;
+            gate.keyboard_open = false;
+            gate.message.clear();
+            self.dirty = true;
+        }
+    }
+
+    fn secondary_passcode_action(&mut self) {
+        let Some(gate) = &mut self.passcode_gate else { return };
+        if gate.stage == PasscodeStage::Unlock {
+            gate.stage = PasscodeStage::Current;
+            gate.input.clear();
+            gate.focus = 0;
+            gate.message = "Enter your current password to continue.".into();
+        } else {
+            self.cancel_passcode_change();
+        }
+    }
+
+    fn submit_passcode(&mut self) {
+        let Some(gate) = &mut self.passcode_gate else { return };
+        let input = std::mem::take(&mut gate.input);
+        gate.message.clear();
+        match gate.stage {
+            PasscodeStage::Unlock => {
+                if gate.store.verify(&input) {
+                    if gate.keyboard_open {
+                        gfn_sdl::stop_text_input();
+                    }
+                    self.passcode_gate = None;
+                } else {
+                    gate.message = "Incorrect password. Try again.".into();
+                }
+            }
+            PasscodeStage::Current => {
+                if gate.store.verify(&input) {
+                    gate.stage = PasscodeStage::New;
+                    gate.message = "Choose a new password with 4 to 12 digits.".into();
+                } else {
+                    gate.message = "Current password is incorrect.".into();
+                }
+            }
+            PasscodeStage::New => {
+                if crate::passcode::valid_passcode(&input) {
+                    gate.new_passcode = input;
+                    gate.stage = PasscodeStage::Confirm;
+                    gate.message = "Enter the new password again to confirm.".into();
+                } else {
+                    gate.message = "Password must contain 4 to 12 digits.".into();
+                }
+            }
+            PasscodeStage::Confirm => {
+                if input == gate.new_passcode {
+                    match gate.store.change(&input) {
+                        Ok(()) => {
+                            if gate.keyboard_open {
+                                gfn_sdl::stop_text_input();
+                            }
+                            self.passcode_gate = None;
+                        }
+                        Err(error) => gate.message = error,
+                    }
+                } else {
+                    gate.stage = PasscodeStage::New;
+                    gate.new_passcode.clear();
+                    gate.message = "Passwords did not match. Choose the new password again.".into();
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn draw_passcode(&mut self, window: &mut Window) {
+        let gate = self.passcode_gate.as_ref().expect("passcode gate is active");
+        let prompt = match gate.stage {
+            PasscodeStage::Unlock => "Enter your password",
+            PasscodeStage::Current => "Enter your current password",
+            PasscodeStage::New => "Choose a new password",
+            PasscodeStage::Confirm => "Confirm your new password",
+        };
+        let primary = match gate.stage {
+            PasscodeStage::Unlock => "Unlock",
+            PasscodeStage::Current => "Continue",
+            PasscodeStage::New => "Continue",
+            PasscodeStage::Confirm => "Save password",
+        };
+        let secondary = if gate.stage == PasscodeStage::Unlock { "Change password" } else { "Cancel" };
+        let masked = "*".repeat(gate.input.len());
+        let message = gate.message.clone();
+        let focus = gate.focus;
+        let p = &mut self.painter;
+        brand(p, window);
+        p.text(window, prompt, CANVAS_W / 2.0, 330.0, 52.0, TEXT, true, Align::Center);
+        let entry = passcode_entry_rect();
+        p.round_rect(window, entry, 18.0, if focus == 0 { BUTTON } else { PANEL });
+        if focus == 0 {
+            p.halo(window, entry, 18.0, 4.0, ACCENT);
+        }
+        p.text(window, if masked.is_empty() { "Enter password" } else { &masked }, CANVAS_W / 2.0, entry.y + 26.0, 42.0, if masked.is_empty() { DIM } else { TEXT }, true, Align::Center);
+        for (index, (rect, label)) in [
+            (passcode_primary_rect(), primary),
+            (passcode_secondary_rect(), secondary),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let focused = focus == index + 1;
+            p.round_rect(window, rect, 14.0, if focused { ACCENT } else { BUTTON });
+            if focused {
+                p.halo(window, rect, 14.0, 4.0, ACCENT);
+            }
+            p.text(window, label, rect.x + rect.w / 2.0, rect.y + 18.0, 30.0, if focused { ON_ACCENT } else { TEXT }, true, Align::Center);
+        }
+        if !message.is_empty() {
+            p.text(window, &message, CANVAS_W / 2.0, 800.0, 28.0, WARN, false, Align::Center);
+        }
+        p.text(window, "Use OK to type with the TV keyboard; enter digits only.", CANVAS_W / 2.0, 880.0, 26.0, DIM, false, Align::Center);
+        footer(p, window, "Left/Right  Choose     OK  Select     Back  Cancel");
     }
 
     fn draw_stats(&mut self, window: &mut Window) {
@@ -1567,6 +1852,50 @@ struct Keyboard {
     opened: Instant,
     /// The TV has reported the panel on screen at least once.
     seen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasscodeStage {
+    Unlock,
+    Current,
+    New,
+    Confirm,
+}
+
+struct PasscodeGate {
+    store: crate::passcode::Store,
+    stage: PasscodeStage,
+    input: String,
+    new_passcode: String,
+    focus: usize,
+    keyboard_open: bool,
+    message: String,
+}
+
+impl PasscodeGate {
+    fn new(store: crate::passcode::Store) -> Self {
+        Self {
+            store,
+            stage: PasscodeStage::Unlock,
+            input: String::new(),
+            new_passcode: String::new(),
+            focus: 0,
+            keyboard_open: false,
+            message: String::new(),
+        }
+    }
+}
+
+fn passcode_entry_rect() -> Rect {
+    Rect::new(CANVAS_W / 2.0 - 300.0, 440.0, 600.0, 92.0)
+}
+
+fn passcode_primary_rect() -> Rect {
+    Rect::new(CANVAS_W / 2.0 - 300.0, 600.0, 280.0, 76.0)
+}
+
+fn passcode_secondary_rect() -> Rect {
+    Rect::new(CANVAS_W / 2.0 + 20.0, 600.0, 280.0, 76.0)
 }
 
 #[derive(Default)]

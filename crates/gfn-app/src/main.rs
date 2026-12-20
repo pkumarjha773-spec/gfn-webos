@@ -23,6 +23,7 @@ mod bluetooth;
 mod crash;
 mod gfx;
 mod qr;
+mod passcode;
 mod release;
 mod screensaver;
 mod session;
@@ -204,6 +205,7 @@ fn run(args: &[String]) -> Result<(), String> {
     println!("data directory: {}", config.data_dir.display());
     let settings_path = settings::StreamSettings::path(&config.data_dir);
     let stream_settings = stream_settings(args, &settings_path)?;
+    let passcode = passcode::Store::load_or_create(&config.data_dir.join("passcode.json"))?;
     let sdl = gfn_sdl::Sdl::init(gfn_sdl::INIT_VIDEO | gfn_sdl::INIT_AUDIO | gfn_sdl::INIT_GAMECONTROLLER)?;
     let mut window = if TV {
         gfn_sdl::Window::open(&sdl, "GeForce NOW", 1920, 1080, true, true)?
@@ -273,6 +275,7 @@ fn run(args: &[String]) -> Result<(), String> {
         bluetooth,
         xbox,
         (stream_settings, settings_path),
+        passcode,
     );
     if let Some(screen) = preview {
         app.preview(screen)?;
